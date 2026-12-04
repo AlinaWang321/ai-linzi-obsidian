@@ -438,6 +438,14 @@ export const SKILL_ACTIONS: {
       return runDeckBuilder(p)
     },
   },
+  {
+    id: 'transcript-visual',
+    name: '逐字稿结构长图:选择逐字稿 → 可视化结构 PNG 长图',
+    fn: async (p) => {
+      const { runTranscriptVisual } = await import('./transcript-visual')
+      await runTranscriptVisual(p)
+    },
+  },
   { id: 'feed-knowledge', name: '存入 AI霖子知识库:当前笔记', fn: feedKnowledge },
 ]
 
