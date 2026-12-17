@@ -40,6 +40,8 @@ interface CloudCrm {
   ytdAmount: number
   lifetimeAmount: number
   lifetimeWonCustomers?: number
+  /** 2026-12-17 续费单独统计（成交额已含续费；老后端没有这个字段） */
+  renewals?: { thisMonth: { deals: number; amount: number }; thisYear: { deals: number; amount: number } } | null
   todos: { open: number; overdue: number; items: CloudCustomerTodo[] }
   silent: { count: number; thresholdDays: number; items: { name: string; stage: string; days: number }[] }
   upcomingConsults7d: number
@@ -547,6 +549,11 @@ export class CockpitView extends ItemView {
       rev.createDiv({ text: '今年总营收 ☁️', cls: 'ai-linzi-cockpit-node-label' })
       rev.createDiv({ text: fmtAmount(crm.ytdAmount), cls: 'ai-linzi-cockpit-rev-num' })
       rev.createDiv({ text: `本月 ${fmtAmount(crm.thisMonth.amount)}`, cls: 'ai-linzi-cockpit-node-sub' })
+      // 2026-12-17 续费单独统计：今年有续费才写一行「其中续费」
+      const ry = crm.renewals?.thisYear
+      if (ry && ry.deals > 0) {
+        rev.createDiv({ text: `其中续费 ${fmtAmount(ry.amount)}（${ry.deals} 笔）`, cls: 'ai-linzi-cockpit-node-sub' })
+      }
     } else {
       node('—', '本月新增线索', 'sea')
       node('—', '本月成交', 'jade')
