@@ -93,6 +93,7 @@ import {
 import { requestConversationTitle } from './conversation-title-modal'
 import { boundedWait } from './bounded-wait'
 import { friendlyErrorMessage } from './friendly-error'
+import { connectWithRetry, isChatConnectionFailure } from './chat-connect-retry'
 import {
   freshChatViewState,
   parseChatViewState,
@@ -6047,7 +6048,9 @@ class ChatView extends ItemView {
       }
     } catch (e) {
       const stopped = isAbortError(e)
-      const msg = e instanceof Error ? e.message : String(e)
+      const rawMsg = e instanceof Error ? e.message : String(e)
+      // 0.7.128：网络层失败不再把浏览器原文（如 Failed to fetch）直接给用户看。
+      const msg = isChatConnectionFailure(e) ? friendlyErrorMessage(rawMsg) : rawMsg
       if (this.pendingVaultTask?.batch) {
         this.pendingVaultTask = pauseVaultBatchTask(
           this.pendingVaultTask,
@@ -9276,7 +9279,8 @@ class ChatView extends ItemView {
     if (!token) return { kind: 'bizError', message: NOT_CONNECTED_MSG }
     // requestUrl 会缓冲完整响应，无法逐块消费主对话的 SSE 文本流；此处是唯一
     // 有意保留的 Fetch 调用，目标域名已在 README 的网络访问披露中明确列出。
-    const res = await window.fetch(`${serverUrl.replace(/\/+$/, '')}/api/plugin/v1/chat`, {
+    // 0.7.128：还没拿到响应头的连接失败（VPN/网络抖动）先自动重连两次，见 chat-connect-retry.ts。
+    const res = await connectWithRetry(() => window.fetch(`${serverUrl.replace(/\/+$/, '')}/api/plugin/v1/chat`, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${token}`,
@@ -9304,7 +9308,7 @@ class ChatView extends ItemView {
         contextMode,
       }),
       signal,
-    })
+    }), (ms) => nativeRetryDelay(ms, signal))
     if (!res.ok) {
       let msg = `请求失败(${res.status})`
       try {
