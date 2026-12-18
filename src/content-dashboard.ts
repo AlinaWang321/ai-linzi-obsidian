@@ -18,6 +18,21 @@ import {
   type PlatformId,
   type PlatformState,
 } from './content-state'
+import {
+  daysBetween,
+  engagementText,
+  localPlatformsWithoutOpc,
+  OPC_CACHE_MS,
+  OPC_PLATFORM_ICON,
+  OPC_STALE_DAYS,
+  opcLink,
+  parseOpcContentResponse,
+  syncBanner,
+  viewsLabel,
+  type OpcContentAccount,
+  type OpcContentMetrics,
+  type OpcContentResult,
+} from './opc-content-metrics'
 
 export const VIEW_TYPE_CONTENT_DASHBOARD = 'ai-linzi-content-dashboard'
 
@@ -373,12 +388,18 @@ const PIPELINE_LANES: { id: PipelineLane; label: string; color: string }[] = [
 ]
 
 export class ContentDashboardView extends ItemView {
-  private mode: DashboardMode = 'matrix'
+  /** 2026-12-18 Alina：一打开先看数据分析（页签也排第一） */
+  private mode: DashboardMode = 'data'
   private refreshTimer: number | null = null
   private dashboardData: DashboardData = { accounts: {}, updatedAt: '' }
   private headerAction: 'refresh' | 'topic' | null = null
   private headerFeedback = ''
   private headerFeedbackTimer: number | null = null
+  /** 0.7.129：「数据分析」优先读 OPC 工作台（只读）；读不到时照旧显示本地手动记录 */
+  private opc: OpcContentResult | null = null
+  private opcLoading = false
+  private opcError = ''
+  private opcFetchedAt = 0
 
   constructor(leaf: WorkspaceLeaf, private plugin: AiLinziPlugin) {
     super(leaf)
@@ -471,7 +492,12 @@ export class ContentDashboardView extends ItemView {
     const title = header.createDiv({ cls: 'ai-linzi-dashboard-heading' })
     title.createDiv({ text: '✍️ 内容发布看板', cls: 'ai-linzi-dashboard-title' })
     title.createSpan({ text: '全平台版', cls: 'ai-linzi-dashboard-version' })
-    title.createEl('p', { text: `数据来源：${normalizePath(this.plugin.settings.outputFolder || 'AI霖子输出')} · 全部保存在本地` })
+    const opcOn = this.mode === 'data' && this.opc?.kind === 'ok'
+    title.createEl('p', {
+      text: opcOn
+        ? `内容进度：${normalizePath(this.plugin.settings.outputFolder || 'AI霖子输出')}（本地）· 平台数据：OPC 工作台（只读）`
+        : `数据来源：${normalizePath(this.plugin.settings.outputFolder || 'AI霖子输出')} · 全部保存在本地`,
+    })
     const actions = header.createDiv({ cls: 'ai-linzi-dashboard-header-actions' })
     actions.createDiv({
       text: this.headerFeedback,
@@ -497,9 +523,9 @@ export class ContentDashboardView extends ItemView {
 
     const tabs = root.createDiv({ cls: 'ai-linzi-dashboard-tabs' })
     for (const [id, label] of [
+      ['data', '数据分析'],
       ['matrix', '发布矩阵'],
       ['pipeline', '创作管线'],
-      ['data', '数据分析'],
     ] as const) {
       const tab = tabs.createEl('button', { text: label })
       tab.toggleClass('is-active', this.mode === id)
@@ -536,6 +562,7 @@ export class ContentDashboardView extends ItemView {
     this.render()
     try {
       await this.loadDashboardData()
+      if (this.mode === 'data' || this.opc) await this.loadOpc(true)
       await new Promise((resolve) => window.setTimeout(resolve, 280))
       this.headerAction = null
       const timeLabel = new Date().toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })
@@ -703,14 +730,51 @@ export class ContentDashboardView extends ItemView {
     }
   }
 
+  private async loadOpc(force: boolean) {
+    if (this.opcLoading) return
+    if (!force && this.opc && Date.now() - this.opcFetchedAt < OPC_CACHE_MS) return
+    if (!this.plugin.getApiToken()) {
+      this.opc = { kind: 'unavailable', reason: 'not-connected' }
+      this.opcError = ''
+      return
+    }
+    this.opcLoading = true
+    try {
+      const raw = await this.plugin.api('/api/plugin/v1/content-metrics')
+      this.opc = parseOpcContentResponse(raw)
+      this.opcError = ''
+    } catch (error) {
+      // 读不到就继续用本地记录；之前读到过的 OPC 数据先保留着
+      this.opcError = error instanceof Error ? error.message : 'OPC 工作台数据暂时读不到'
+    } finally {
+      this.opcFetchedAt = Date.now()
+      this.opcLoading = false
+    }
+  }
+
+  private ensureOpc() {
+    if (this.opcLoading || (this.opc && Date.now() - this.opcFetchedAt < OPC_CACHE_MS) || (this.opcError && Date.now() - this.opcFetchedAt < OPC_CACHE_MS)) return
+    void this.loadOpc(false).then(() => {
+      if (this.mode === 'data') this.render()
+    })
+  }
+
   private renderData(root: HTMLElement, records: ContentRecord[]) {
-    const hint = root.createDiv({ cls: 'ai-linzi-dashboard-hint' })
-    hint.createEl('strong', { text: '📷 数据怎么进来：' })
-    hint.createSpan({ text: '各平台不对个人号开放完整数据 API。你可主动选择后台截图交给 AI霖子识别，核对后再保存；保存的指标只存在本地 Vault。' })
+    this.ensureOpc()
     const now = new Date()
     const monthStart = new Date(now.getFullYear(), now.getMonth(), 1)
     const nextMonth = new Date(now.getFullYear(), now.getMonth() + 1, 1)
     const metrics = PLATFORM_IDS.map((id) => this.platformMetrics(id, records, monthStart, nextMonth))
+    if (this.opc?.kind === 'ok') {
+      this.renderOpcData(root, this.opc.data, metrics)
+      return
+    }
+    const hint = root.createDiv({ cls: 'ai-linzi-dashboard-hint' })
+    hint.createEl('strong', { text: '📷 数据怎么进来：' })
+    hint.createSpan({ text: '各平台不对个人号开放完整数据 API。你可主动选择后台截图交给 AI霖子识别，核对后再保存；保存的指标只存在本地 Vault。' })
+    if (this.opcLoading) hint.createDiv({ text: '正在读取 OPC 工作台的内容数据…', cls: 'ai-linzi-dashboard-hint-note' })
+    else if (this.opcError) hint.createDiv({ text: 'OPC 工作台的内容数据暂时读不到，先显示本地记录；稍后点「↻ 刷新」再试。', cls: 'ai-linzi-dashboard-hint-note' })
+    else if (this.opc?.kind === 'unavailable' && this.opc.reason === 'empty') hint.createDiv({ text: 'OPC 工作台里还没有账号数据。在 OPC 工作台「内容 · 我的账号」添加账号或用浏览器扩展同步后，这里会自动显示。', cls: 'ai-linzi-dashboard-hint-note' })
     const grid = root.createDiv({ cls: 'ai-linzi-dashboard-account-grid' })
     for (const item of metrics) this.renderAccount(grid, item)
     this.renderFollowersChart(root, metrics)
@@ -809,6 +873,94 @@ export class ContentDashboardView extends ItemView {
       const title = item.createEl('button', { text: row.record.title, cls: 'ai-linzi-dashboard-top-title' })
       title.onclick = () => void this.openRecord(row.record)
       item.createSpan({ text: `${row.id === 'wechat' || row.id === 'xiaohongshu' ? '阅读' : '播放'} ${formatNumber(row.state.views)} · 互动 ${formatNumber(row.state.engagement)} · 涨粉 ${formatNumber(row.state.followersGained)}`, cls: 'ai-linzi-dashboard-top-metrics' })
+    })
+  }
+
+  private renderOpcData(root: HTMLElement, data: OpcContentMetrics, localMetrics: PlatformMetrics[]) {
+    const banner = syncBanner(data)
+    const hint = root.createDiv({ cls: `ai-linzi-dashboard-hint is-opc${banner.stale ? ' is-stale' : ''}` })
+    hint.createSpan({ text: banner.text })
+    const go = hint.createEl('button', { text: '去 OPC 工作台 ↗', cls: 'ai-linzi-dashboard-hint-link' })
+    go.onclick = () => window.open(opcLink(this.plugin.settings.serverUrl, data.links.accounts))
+    if (this.opcError) hint.createDiv({ text: '刚才重新读取没成功，先显示上一次读到的数据。', cls: 'ai-linzi-dashboard-hint-note' })
+
+    const panel = root.createDiv({ cls: 'ai-linzi-dashboard-panel' })
+    this.sectionHeading(panel, '📊 平台账号', `${data.accounts.length} 个账号 · 同一平台多个账号分开显示 · 来自 OPC 工作台`)
+    const grid = panel.createDiv({ cls: 'ai-linzi-dashboard-account-grid is-opc' })
+    for (const account of data.accounts) this.renderOpcAccount(grid, account, data)
+    const missing = localPlatformsWithoutOpc(data, PLATFORM_IDS)
+    if (missing.length) {
+      panel.createDiv({ text: '以下平台在 OPC 工作台里还没有数据，继续用本地记录：', cls: 'ai-linzi-dashboard-subnote' })
+      const local = panel.createDiv({ cls: 'ai-linzi-dashboard-account-grid' })
+      for (const item of localMetrics) if (missing.includes(item.id)) this.renderAccount(local, item)
+    }
+    this.renderOpcTop(root, data)
+  }
+
+  private opcIcon(parent: HTMLElement, platform: string) {
+    const icon = OPC_PLATFORM_ICON[platform] ?? { text: '·', cls: 'other' }
+    parent.createSpan({ text: icon.text, cls: `ai-linzi-dashboard-platform-icon is-${icon.cls}` })
+  }
+
+  private renderOpcAccount(parent: HTMLElement, account: OpcContentAccount, data: OpcContentMetrics) {
+    const card = parent.createDiv({ cls: 'ai-linzi-dashboard-account is-opc' })
+    const header = card.createDiv({ cls: 'ai-linzi-dashboard-account-head' })
+    this.opcIcon(header, account.platform)
+    header.createSpan({ text: account.platformLabel, cls: 'ai-linzi-dashboard-account-name' })
+    header.createSpan({ text: account.name || '未命名账号', cls: 'ai-linzi-dashboard-account-handle' })
+    const stale = Boolean(account.lastDay && daysBetween(data.today, account.lastDay) > OPC_STALE_DAYS)
+    const syncText = !account.lastDay
+      ? '还没同步过'
+      : account.firstDay === account.lastDay
+        ? `${shortDate(account.lastDay)} 首次记录`
+        : `OPC 同步 · ${shortDate(account.lastDay)}`
+    header.createSpan({ text: syncText, cls: `ai-linzi-dashboard-account-sync${stale ? ' is-stale' : ''}` })
+    const stats = card.createDiv({ cls: 'ai-linzi-dashboard-account-stats' })
+    const growth = account.monthGrowth
+    for (const [value, label, tone] of [
+      [account.followers == null ? '—' : formatNumber(account.followers), '粉丝', ''],
+      [growth == null ? '—' : `${growth >= 0 ? '+' : '-'}${formatNumber(Math.abs(growth))}`, '本月净增', growth == null ? '' : growth >= 0 ? 'jade' : 'down'],
+      [account.avgViews30 == null ? '—' : formatNumber(account.avgViews30), `平均${viewsLabel(account.platform)}（近30天）`, ''],
+      [String(account.monthPublished), '本月发布', ''],
+    ]) {
+      const stat = stats.createDiv()
+      stat.createDiv({ text: value, cls: `ai-linzi-dashboard-account-number${tone ? ` is-${tone}` : ''}` })
+      stat.createDiv({ text: label, cls: 'ai-linzi-dashboard-account-label' })
+    }
+    const points = account.weeks.filter((v): v is number => v != null)
+    if (points.length > 1) {
+      const trend = card.createDiv({ cls: 'ai-linzi-dashboard-mini-trend', attr: { title: '近 12 周粉丝（每周一个点）' } })
+      const min = Math.min(...points)
+      const range = Math.max(...points) - min || 1
+      for (const [index, value] of points.entries()) {
+        const bar = trend.createDiv({ cls: `ai-linzi-dashboard-mini-bar${index === points.length - 1 ? ' is-latest' : ''}` })
+        bar.style.height = `${15 + ((value - min) / range) * 85}%`
+        bar.title = value.toLocaleString('zh-CN')
+      }
+    } else {
+      card.createDiv({ text: '记录满一周后出现粉丝曲线', cls: 'ai-linzi-dashboard-mini-empty' })
+    }
+    const actions = card.createDiv({ cls: 'ai-linzi-dashboard-account-actions' })
+    const open = actions.createEl('button', { text: '在 OPC 查看 ↗' })
+    open.onclick = () => window.open(opcLink(this.plugin.settings.serverUrl, data.links.accounts))
+  }
+
+  private renderOpcTop(root: HTMLElement, data: OpcContentMetrics) {
+    const panel = root.createDiv({ cls: 'ai-linzi-dashboard-panel' })
+    this.sectionHeading(panel, '🏆 本月内容 Top', '跨平台按阅读/播放排序 · 来自 OPC 同步的作品 · 点标题去 OPC 看详情')
+    if (data.top.length === 0) {
+      this.empty(panel, '这个月 OPC 里还没有同步到带阅读/播放数的作品。用浏览器扩展打开平台后台同步后，这里会自动排行。')
+      return
+    }
+    const list = panel.createDiv({ cls: 'ai-linzi-dashboard-top-list' })
+    data.top.forEach((row, index) => {
+      const item = list.createDiv({ cls: 'ai-linzi-dashboard-top-row' })
+      item.createSpan({ text: String(index + 1), cls: 'ai-linzi-dashboard-top-rank' })
+      this.opcIcon(item, row.platform)
+      const title = item.createEl('button', { text: row.title, cls: 'ai-linzi-dashboard-top-title', attr: { title: `${row.platformLabel} · ${row.accountName} · ${row.publishedOn}` } })
+      title.onclick = () => window.open(opcLink(this.plugin.settings.serverUrl, data.links.overview))
+      const extra = engagementText(row)
+      item.createSpan({ text: `${viewsLabel(row.platform)} ${formatNumber(row.views)}${extra ? ` · ${extra}` : ''} · ${shortDate(row.publishedOn)}`, cls: 'ai-linzi-dashboard-top-metrics' })
     })
   }
 
