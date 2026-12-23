@@ -402,8 +402,10 @@ export class ContentDashboardView extends ItemView {
     this.render()
     try {
       await this.loadDashboardData()
-      if (this.mode === 'calendar') await this.loadCalendar(this.calendarMonth, true)
-      else await this.loadOpc(true)
+      if (this.mode === 'calendar') {
+        await this.loadCalendar(this.calendarMonth, true)
+        if (this.calendarErrors.has(this.calendarMonth)) throw new Error('发布日历暂时读不到，请检查网络后再试')
+      } else await this.loadOpc(true)
       await new Promise((resolve) => window.setTimeout(resolve, 280))
       this.headerAction = null
       const timeLabel = new Date().toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })
@@ -429,13 +431,14 @@ export class ContentDashboardView extends ItemView {
     }
   }
 
-  private async loadOpc(force: boolean) {
-    if (this.opcLoading) return
-    if (!force && this.opc && Date.now() - this.opcFetchedAt < OPC_CACHE_MS) return
+  /** 返回 true = 这次真的去读了，需要重画；没登录必须返回 false，否则重画又触发读取，会死循环卡死 Obsidian */
+  private async loadOpc(force: boolean): Promise<boolean> {
+    if (this.opcLoading) return false
+    if (!force && this.opc && Date.now() - this.opcFetchedAt < OPC_CACHE_MS) return false
     if (!this.plugin.getApiToken()) {
       this.opc = { kind: 'unavailable', reason: 'not-connected' }
       this.opcError = ''
-      return
+      return false
     }
     this.opcLoading = true
     try {
@@ -449,12 +452,13 @@ export class ContentDashboardView extends ItemView {
       this.opcFetchedAt = Date.now()
       this.opcLoading = false
     }
+    return true
   }
 
   private ensureOpc() {
     if (this.opcLoading || (this.opc && Date.now() - this.opcFetchedAt < OPC_CACHE_MS) || (this.opcError && Date.now() - this.opcFetchedAt < OPC_CACHE_MS)) return
-    void this.loadOpc(false).then(() => {
-      if (this.mode === 'data') this.render()
+    void this.loadOpc(false).then((loaded) => {
+      if (loaded && this.mode === 'data') this.render()
     })
   }
 
