@@ -1,22 +1,16 @@
 import { ItemView, Modal, Notice, Setting, TFile, WorkspaceLeaf, normalizePath } from 'obsidian'
 import type AiLinziPlugin from './main'
-import { chooseComputerAiImageReferences, imageMediaTypeFromDataUrl, runDistribute, runTopicRadar, runWechatWriter } from './actions'
+import { chooseComputerAiImageReferences, imageMediaTypeFromDataUrl, runTopicRadar } from './actions'
 import { AI_LINZI_CONTENT_DASHBOARD_ICON_ID } from './brand-assets'
 import {
   aggregateContentRecords,
-  consecutivePublishDays,
   deriveContentRecord,
   isDashboardContentPath,
   isDateInRange,
-  parseLocalDate,
-  pipelineLane,
   PLATFORM_IDS,
   PLATFORM_LABELS,
   type ContentRecord,
-  type DistributionStage,
-  type PipelineLane,
   type PlatformId,
-  type PlatformState,
 } from './content-state'
 import {
   daysBetween,
@@ -33,13 +27,23 @@ import {
   type OpcContentMetrics,
   type OpcContentResult,
 } from './opc-content-metrics'
+import {
+  calendarUnavailableText,
+  eventPath,
+  eventTip,
+  monthLabel,
+  parseOpcCalendar,
+  shiftMonth,
+  type OpcCalendar,
+  type OpcCalendarResult,
+} from './opc-content-calendar'
 
 export const VIEW_TYPE_CONTENT_DASHBOARD = 'ai-linzi-content-dashboard'
 
 const IMAGE_EXTENSIONS = new Set(['png', 'jpg', 'jpeg', 'webp', 'gif'])
 const PLATFORM_ICONS: Record<PlatformId, string> = { wechat: '公', xiaohongshu: '红', shipinhao: '视', douyin: '抖' }
 
-type DashboardMode = 'matrix' | 'pipeline' | 'data'
+type DashboardMode = 'data' | 'calendar'
 
 interface PlatformMetrics {
   id: PlatformId
@@ -149,125 +153,6 @@ function scanContent(plugin: AiLinziPlugin): ContentRecord[] {
   return aggregateContentRecords(records)
 }
 
-function pipelineDate(record: ContentRecord): string {
-  const published = PLATFORM_IDS.map((id) => record.platforms[id].publishedDate).filter(Boolean).sort().at(-1)
-  return published || record.draftDate || record.createdDate
-}
-
-function stageLabel(platform: PlatformState): string {
-  if (platform.stage === 'published') return `✅ ${shortDate(platform.publishedDate)}`
-  if (platform.stage === 'ready') return '⏳ 待发布'
-  if (platform.stage === 'planned') return '＋ 计划'
-  if (platform.stage === 'not-applicable') return '–'
-  return '＋ 计划'
-}
-
-function stageClass(stage: DistributionStage): string {
-  if (stage === 'published') return 'is-published'
-  if (stage === 'ready') return 'is-ready'
-  if (stage === 'planned') return 'is-planned'
-  if (stage === 'not-applicable') return 'is-not-applicable'
-  return 'is-unplanned'
-}
-
-function stageToStoredStatus(platform: PlatformId, stage: DistributionStage): string {
-  if (stage === 'not-applicable') return '不适用'
-  if (stage === 'unplanned') return '未开始'
-  if (stage === 'planned') return '计划中'
-  if (platform === 'wechat') return stage === 'published' ? '已正式发布' : '已生成草稿'
-  if (platform === 'xiaohongshu') return stage === 'published' ? '小红书已发布' : '已生成小红书图文'
-  if (platform === 'shipinhao') return stage === 'published' ? '视频已发布' : '已生成视频'
-  return stage === 'published' ? '抖音已发布' : '已生成抖音内容'
-}
-
-function statusField(platform: PlatformId): string {
-  return platform === 'wechat' ? '公众号状态' : platform === 'xiaohongshu' ? '小红书状态' : platform === 'shipinhao' ? '视频号状态' : '抖音状态'
-}
-
-function generatedDateField(platform: PlatformId): string {
-  return platform === 'wechat' ? '草稿日期' : `${PLATFORM_LABELS[platform]}生成时间`
-}
-
-function publishedDateField(platform: PlatformId): string {
-  return `${PLATFORM_LABELS[platform]}发布日期`
-}
-
-function urlField(platform: PlatformId): string {
-  return `${PLATFORM_LABELS[platform]}链接`
-}
-
-class PlatformStatusModal extends Modal {
-  private submitted = false
-  private resolve!: (value: { stage: DistributionStage; date: string; url: string } | null) => void
-  readonly result: Promise<{ stage: DistributionStage; date: string; url: string } | null>
-
-  constructor(
-    app: AiLinziPlugin['app'],
-    private platform: PlatformId,
-    private current: PlatformState,
-  ) {
-    super(app)
-    this.result = new Promise((resolve) => (this.resolve = resolve))
-    this.open()
-  }
-
-  onOpen() {
-    this.titleEl.setText(`修改${PLATFORM_LABELS[this.platform]}状态`)
-    let stage: DistributionStage = this.current.stage === 'not-applicable' ? 'not-applicable' : this.current.stage
-    let date = this.current.publishedDate || this.current.generatedDate || isoToday()
-    let url = this.current.url
-    this.contentEl.createEl('p', {
-      text: '这里只记录本地进度，不会替你自动发布到平台。标记已发布时可填写日期和链接。',
-      cls: 'setting-item-description',
-    })
-    new Setting(this.contentEl).setName('分发状态').addDropdown((input) =>
-      input
-        .addOption('unplanned', '未计划')
-        .addOption('planned', '计划分发')
-        .addOption('ready', '待发布（内容已完成）')
-        .addOption('published', '已发布')
-        .addOption('not-applicable', '不适用')
-        .setValue(stage)
-        .onChange((value) => (stage = value as DistributionStage)),
-    )
-    new Setting(this.contentEl)
-      .setName('状态日期')
-      .setDesc('待发布或已发布时使用')
-      .addText((input) => input.setPlaceholder('YYYY-MM-DD').setValue(date).onChange((value) => (date = value.trim())))
-    new Setting(this.contentEl)
-      .setName('发布链接（选填）')
-      .addText((input) => {
-        input.setPlaceholder('https://...').setValue(url).onChange((value) => (url = value.trim()))
-        input.inputEl.addClass('ai-linzi-full-width')
-      })
-    new Setting(this.contentEl)
-      .addButton((button) => button.setButtonText('取消').onClick(() => this.close()))
-      .addButton((button) =>
-        button
-          .setButtonText('保存状态')
-          .setCta()
-          .onClick(() => {
-            if ((stage === 'ready' || stage === 'published') && (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !parseLocalDate(date))) {
-              new Notice('状态日期请填写为 YYYY-MM-DD')
-              return
-            }
-            if (url && !/^https?:\/\//i.test(url)) {
-              new Notice('发布链接需要以 http:// 或 https:// 开头')
-              return
-            }
-            this.submitted = true
-            this.resolve({ stage, date, url })
-            this.close()
-          }),
-      )
-  }
-
-  onClose() {
-    if (!this.submitted) this.resolve(null)
-    this.contentEl.empty()
-  }
-}
-
 class AccountMetricsModal extends Modal {
   private submitted = false
   private resolve!: (value: PlatformMetrics | null) => void
@@ -332,61 +217,6 @@ class AccountMetricsModal extends Modal {
   }
 }
 
-class ContentMetricsModal extends Modal {
-  private submitted = false
-  private resolve!: (value: { views: number; engagement: number; followersGained: number } | null) => void
-  readonly result: Promise<{ views: number; engagement: number; followersGained: number } | null>
-
-  constructor(
-    app: AiLinziPlugin['app'],
-    private platform: PlatformId,
-    current: { views: number; engagement: number; followersGained: number },
-  ) {
-    super(app)
-    this.current = current
-    this.result = new Promise((resolve) => (this.resolve = resolve))
-    this.open()
-  }
-
-  private current: { views: number; engagement: number; followersGained: number }
-
-  onOpen() {
-    this.titleEl.setText(`记录${PLATFORM_LABELS[this.platform]}单篇数据`)
-    let views = String(this.current.views || '')
-    let engagement = String(this.current.engagement || '')
-    let followersGained = String(this.current.followersGained || '')
-    const viewLabel = this.platform === 'wechat' || this.platform === 'xiaohongshu' ? '阅读' : '播放'
-    new Setting(this.contentEl).setName(`${viewLabel}量`).addText((input) => input.setValue(views).onChange((value) => (views = value.trim())))
-    new Setting(this.contentEl).setName('互动（赞藏/点赞等）').addText((input) => input.setValue(engagement).onChange((value) => (engagement = value.trim())))
-    new Setting(this.contentEl).setName('涨粉').addText((input) => input.setValue(followersGained).onChange((value) => (followersGained = value.trim())))
-    new Setting(this.contentEl)
-      .addButton((button) => button.setButtonText('取消').onClick(() => this.close()))
-      .addButton((button) =>
-        button
-          .setButtonText('保存数据')
-          .setCta()
-          .onClick(() => {
-            this.submitted = true
-            this.resolve({ views: numberValue(views), engagement: numberValue(engagement), followersGained: numberValue(followersGained) })
-            this.close()
-          }),
-      )
-  }
-
-  onClose() {
-    if (!this.submitted) this.resolve(null)
-    this.contentEl.empty()
-  }
-}
-
-const PIPELINE_LANES: { id: PipelineLane; label: string; color: string }[] = [
-  { id: 'topic', label: '选题库', color: '#8a7e74' },
-  { id: 'draft', label: '草稿', color: '#5c7bb0' },
-  { id: 'production', label: '制作中', color: '#2e5a8f' },
-  { id: 'distribution', label: '分发中', color: '#d4a50c' },
-  { id: 'done', label: '已发完', color: '#3db389' },
-]
-
 export class ContentDashboardView extends ItemView {
   /** 2026-12-18 Alina：一打开先看数据分析（页签也排第一） */
   private mode: DashboardMode = 'data'
@@ -400,6 +230,12 @@ export class ContentDashboardView extends ItemView {
   private opcLoading = false
   private opcError = ''
   private opcFetchedAt = 0
+  /** 0.7.130：「发布日历」读 OPC 工作台的发布日历（只读），按月缓存 */
+  private calendarMonth = isoToday().slice(0, 7)
+  private calendars = new Map<string, { result: OpcCalendarResult; at: number }>()
+  private calendarErrors = new Map<string, number>()
+  private calendarLoading = new Set<string>()
+  private calendarOpen = new Set<string>()
 
   constructor(leaf: WorkspaceLeaf, private plugin: AiLinziPlugin) {
     super(leaf)
@@ -483,7 +319,6 @@ export class ContentDashboardView extends ItemView {
   }
 
   private render() {
-    const records = scanContent(this.plugin)
     const root = this.contentEl
     root.empty()
     root.addClass('ai-linzi-dashboard-root')
@@ -493,10 +328,13 @@ export class ContentDashboardView extends ItemView {
     title.createDiv({ text: '✍️ 内容发布看板', cls: 'ai-linzi-dashboard-title' })
     title.createSpan({ text: '全平台版', cls: 'ai-linzi-dashboard-version' })
     const opcOn = this.mode === 'data' && this.opc?.kind === 'ok'
+    const outputFolder = normalizePath(this.plugin.settings.outputFolder || 'AI霖子输出')
     title.createEl('p', {
-      text: opcOn
-        ? `内容进度：${normalizePath(this.plugin.settings.outputFolder || 'AI霖子输出')}（本地）· 平台数据：OPC 工作台（只读）`
-        : `数据来源：${normalizePath(this.plugin.settings.outputFolder || 'AI霖子输出')} · 全部保存在本地`,
+      text: this.mode === 'calendar'
+        ? '发布日历：OPC 工作台（只读，和网页同一份数据）'
+        : opcOn
+          ? `本地内容：${outputFolder} · 平台数据：OPC 工作台（只读）`
+          : `数据来源：${outputFolder} · 全部保存在本地`,
     })
     const actions = header.createDiv({ cls: 'ai-linzi-dashboard-header-actions' })
     actions.createDiv({
@@ -524,8 +362,7 @@ export class ContentDashboardView extends ItemView {
     const tabs = root.createDiv({ cls: 'ai-linzi-dashboard-tabs' })
     for (const [id, label] of [
       ['data', '数据分析'],
-      ['matrix', '发布矩阵'],
-      ['pipeline', '创作管线'],
+      ['calendar', '发布日历'],
     ] as const) {
       const tab = tabs.createEl('button', { text: label })
       tab.toggleClass('is-active', this.mode === id)
@@ -535,12 +372,15 @@ export class ContentDashboardView extends ItemView {
       }
     }
 
-    if (this.mode === 'matrix') this.renderMatrix(root, records)
-    else if (this.mode === 'pipeline') this.renderPipeline(root, records)
-    else this.renderData(root, records)
+    if (this.mode === 'calendar') this.renderCalendar(root)
+    else this.renderData(root, scanContent(this.plugin))
 
     const footer = root.createDiv({ cls: 'ai-linzi-dashboard-footer' })
-    footer.createSpan({ text: '发布状态与数据全部存在笔记 frontmatter（本地）' })
+    if (this.mode === 'calendar') {
+      footer.createSpan({ text: '这里不能改数据；写稿、排日期和看作品复盘都在 OPC 工作台' })
+      return
+    }
+    footer.createSpan({ text: '手动记录的平台数据只存在本地 Vault' })
     footer.createSpan({ text: '截图只在你主动选择后发给 AI霖子识别；识别结果须确认才保存' })
   }
 
@@ -562,7 +402,8 @@ export class ContentDashboardView extends ItemView {
     this.render()
     try {
       await this.loadDashboardData()
-      if (this.mode === 'data' || this.opc) await this.loadOpc(true)
+      if (this.mode === 'calendar') await this.loadCalendar(this.calendarMonth, true)
+      else await this.loadOpc(true)
       await new Promise((resolve) => window.setTimeout(resolve, 280))
       this.headerAction = null
       const timeLabel = new Date().toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })
@@ -585,148 +426,6 @@ export class ContentDashboardView extends ItemView {
     } finally {
       this.headerAction = null
       this.render()
-    }
-  }
-
-  private renderMatrix(root: HTMLElement, records: ContentRecord[]) {
-    const now = new Date()
-    const monthStart = new Date(now.getFullYear(), now.getMonth(), 1)
-    const nextMonth = new Date(now.getFullYear(), now.getMonth() + 1, 1)
-    const monthPublishes = records.flatMap((record) => PLATFORM_IDS.map((id) => record.platforms[id].publishedDate)).filter((date) => isDateInRange(date, monthStart, nextMonth)).length
-    const distributed = records.filter((record) => PLATFORM_IDS.some((id) => record.platforms[id].stage !== 'unplanned' && record.platforms[id].stage !== 'not-applicable'))
-    const average = distributed.length === 0 ? 0 : distributed.reduce((sum, record) => sum + PLATFORM_IDS.filter((id) => record.platforms[id].stage === 'ready' || record.platforms[id].stage === 'published').length, 0) / distributed.length
-    const waiting = records.filter((record) => {
-      const states = PLATFORM_IDS.map((id) => record.platforms[id].stage)
-      return states.includes('published') && (states.includes('ready') || states.includes('planned'))
-    }).length
-    this.renderStats(root, [
-      { value: String(monthPublishes), label: '本月发布次数（全平台）', note: '每个平台各算 1 次' },
-      { value: average.toFixed(average % 1 ? 1 : 0), label: '平均分发平台数 / 篇', note: '一鱼多吃指数', tone: 'jade' },
-      { value: String(waiting), label: '待分发', note: '已发过 1 个平台的增量', tone: 'gold' },
-      { value: `${consecutivePublishDays(records)} 天`, label: '连续发布', note: '跨平台任一发布都算' },
-    ])
-
-    const card = root.createDiv({ cls: 'ai-linzi-dashboard-panel ai-linzi-dashboard-matrix-panel' })
-    this.sectionHeading(card, '发布矩阵', '每篇内容 × 每个平台的分发状态 · 点格子改状态')
-    if (records.length === 0) {
-      this.empty(card, '还没有内容资产。先生成一个选题或公众号草稿，矩阵会自动出现。')
-      return
-    }
-    const scroll = card.createDiv({ cls: 'ai-linzi-dashboard-table-scroll' })
-    const table = scroll.createEl('table', { cls: 'ai-linzi-dashboard-matrix' })
-    const head = table.createEl('thead').createEl('tr')
-    head.createEl('th', { text: '内容' })
-    for (const id of PLATFORM_IDS) {
-      const th = head.createEl('th')
-      this.platformIcon(th, id)
-      th.createSpan({ text: PLATFORM_LABELS[id] })
-    }
-    const body = table.createEl('tbody')
-    for (const record of records) {
-      const row = body.createEl('tr')
-      const content = row.createEl('td')
-      const title = content.createEl('button', { text: record.title, cls: 'ai-linzi-dashboard-matrix-title' })
-      title.onclick = () => void this.openRecord(record)
-      content.createDiv({ text: `创建 ${shortDate(record.createdDate)} · 来源：${record.sourceSkill}`, cls: 'ai-linzi-dashboard-matrix-meta' })
-      for (const id of PLATFORM_IDS) {
-        const cell = row.createEl('td')
-        const platform = record.platforms[id]
-        const chip = cell.createEl('button', {
-          text: stageLabel(platform),
-          cls: `ai-linzi-dashboard-status-chip ${stageClass(platform.stage)}`,
-          attr: { title: `修改${PLATFORM_LABELS[id]}状态` },
-        })
-        chip.onclick = () => void this.updatePlatformStatus(record, id, chip)
-        if (platform.stage === 'published') {
-          const metrics = cell.createEl('button', {
-            text: platform.views || platform.engagement || platform.followersGained ? '数据 ✓' : '＋ 数据',
-            cls: 'ai-linzi-dashboard-metrics-link',
-            attr: { title: `记录${PLATFORM_LABELS[id]}单篇表现` },
-          })
-          metrics.onclick = () => void this.editContentMetrics(record, id, metrics)
-        }
-      }
-    }
-    const legend = card.createDiv({ cls: 'ai-linzi-dashboard-legend' })
-    for (const label of ['✅ 已发布（记录日期，可填链接）', '⏳ 待发布（改写完成）', '＋ 计划（准备分发）', '– 不适用']) legend.createSpan({ text: label })
-
-    const hint = root.createDiv({ cls: 'ai-linzi-dashboard-hint' })
-    hint.createEl('strong', { text: '💡 「待分发」是最容易捡的增量：' })
-    hint.createSpan({ text: `${waiting} 篇内容已在至少一个平台发布，但计划里仍有平台没发。` })
-  }
-
-  private renderStats(root: HTMLElement, stats: { value: string; label: string; note: string; tone?: string }[]) {
-    const wrapper = root.createDiv({ cls: 'ai-linzi-dashboard-stats' })
-    for (const stat of stats) {
-      const card = wrapper.createDiv({ cls: 'ai-linzi-dashboard-stat' })
-      card.createDiv({ text: stat.value, cls: `ai-linzi-dashboard-stat-number${stat.tone ? ` is-${stat.tone}` : ''}` })
-      card.createDiv({ text: stat.label, cls: 'ai-linzi-dashboard-stat-label' })
-      card.createDiv({ text: stat.note, cls: 'ai-linzi-dashboard-stat-note' })
-    }
-  }
-
-  private renderPipeline(root: HTMLElement, records: ContentRecord[]) {
-    const heading = root.createDiv({ cls: 'ai-linzi-dashboard-section-heading is-open' })
-    heading.createEl('h3', { text: '创作管线' })
-    heading.createSpan({ text: '从选题到全平台发完 · 卡片下方是各平台分发状态' })
-    const board = root.createDiv({ cls: 'ai-linzi-dashboard-pipeline' })
-    for (const lane of PIPELINE_LANES) {
-      const laneRecords = records.filter((record) => pipelineLane(record) === lane.id)
-      const column = board.createDiv({ cls: `ai-linzi-dashboard-pipeline-lane is-${lane.id}` })
-      const header = column.createDiv({ cls: 'ai-linzi-dashboard-pipeline-head' })
-      const dot = header.createSpan({ cls: 'ai-linzi-dashboard-pipeline-dot' })
-      dot.style.backgroundColor = lane.color
-      header.createSpan({ text: lane.label })
-      header.createSpan({ text: String(laneRecords.length), cls: 'ai-linzi-dashboard-pipeline-count' })
-      if (lane.id === 'topic') {
-        const add = header.createEl('button', { text: '＋ 选题', cls: 'ai-linzi-dashboard-pipeline-add' })
-        add.onclick = () => void runTopicRadar(this.plugin).then(() => this.render())
-      }
-      const list = column.createDiv({ cls: 'ai-linzi-dashboard-pipeline-list' })
-      if (laneRecords.length === 0) this.empty(list, '暂无内容')
-      for (const record of laneRecords) this.renderPipelineCard(list, record, lane.id)
-    }
-    const legend = root.createDiv({ cls: 'ai-linzi-dashboard-legend' })
-    legend.createSpan({ text: '平台角标：亮色＝已发布 · 虚线框＝待发布 · 灰色＝未计划' })
-    legend.createSpan({ text: '「分发中」＝至少发了 1 个平台，但计划里还有没发的' })
-  }
-
-  private renderPipelineCard(parent: HTMLElement, record: ContentRecord, lane: PipelineLane) {
-    const card = parent.createDiv({ cls: 'ai-linzi-dashboard-pipeline-card' })
-    card.setAttribute('tabindex', '0')
-    card.setAttribute('role', 'button')
-    card.onclick = () => void this.openRecord(record)
-    card.onkeydown = (event) => {
-      if (event.key === 'Enter' || event.key === ' ') void this.openRecord(record)
-    }
-    card.createDiv({ text: record.title, cls: 'ai-linzi-dashboard-pipeline-title' })
-    card.createDiv({ text: `${shortDate(pipelineDate(record))} · ${record.sourceSkill}`, cls: 'ai-linzi-dashboard-pipeline-meta' })
-    const platforms = card.createDiv({ cls: 'ai-linzi-dashboard-pipeline-platforms' })
-    for (const id of PLATFORM_IDS) {
-      const platform = record.platforms[id]
-      const button = platforms.createEl('button', {
-        text: PLATFORM_ICONS[id],
-        cls: `ai-linzi-dashboard-platform-dot is-${id} ${stageClass(platform.stage)}`,
-        attr: { title: `${PLATFORM_LABELS[id]}：${stageLabel(platform)}` },
-      })
-      button.onclick = (event) => {
-        event.stopPropagation()
-        void this.updatePlatformStatus(record, id, button)
-      }
-    }
-    const actions = card.createDiv({ cls: 'ai-linzi-dashboard-pipeline-actions' })
-    if (lane === 'topic') {
-      const write = actions.createEl('button', { text: '开始写作' })
-      write.onclick = (event) => {
-        event.stopPropagation()
-        void this.runRecordAction(record, () => runWechatWriter(this.plugin), write)
-      }
-    } else if (record.kind === '公众号文章' && record.platforms.xiaohongshu.stage === 'unplanned') {
-      const distribute = actions.createEl('button', { text: '生成分发包' })
-      distribute.onclick = (event) => {
-        event.stopPropagation()
-        void this.runRecordAction(record, () => runDistribute(this.plugin), distribute)
-      }
     }
   }
 
@@ -757,6 +456,109 @@ export class ContentDashboardView extends ItemView {
     void this.loadOpc(false).then(() => {
       if (this.mode === 'data') this.render()
     })
+  }
+
+  /** 返回 true = 这次真的去读了（成功或失败），需要重画 */
+  private async loadCalendar(month: string, force = false): Promise<boolean> {
+    if (this.calendarLoading.has(month)) return false
+    const fresh = (at: number | undefined) => at !== undefined && Date.now() - at < OPC_CACHE_MS
+    if (!force && (fresh(this.calendars.get(month)?.at) || fresh(this.calendarErrors.get(month)))) return false
+    if (!this.plugin.getApiToken()) {
+      this.calendars.set(month, { result: { kind: 'unavailable', reason: 'not-connected' }, at: 0 })
+      return false
+    }
+    this.calendarLoading.add(month)
+    try {
+      const raw = await this.plugin.api(`/api/plugin/v1/content-calendar?month=${month}`)
+      this.calendars.set(month, { result: parseOpcCalendar(raw), at: Date.now() })
+      this.calendarErrors.delete(month)
+    } catch {
+      // 之前读到过的先留着，界面上说明这次没读成功
+      this.calendarErrors.set(month, Date.now())
+    } finally {
+      this.calendarLoading.delete(month)
+    }
+    return true
+  }
+
+  private showCalendarMonth(month: string) {
+    this.calendarMonth = month
+    this.calendarOpen.clear()
+    this.render()
+  }
+
+  private renderCalendar(root: HTMLElement) {
+    const month = this.calendarMonth
+    void this.loadCalendar(month).then((loaded) => {
+      if (loaded && this.mode === 'calendar' && this.calendarMonth === month) this.render()
+    })
+    const entry = this.calendars.get(month)?.result
+    if (entry?.kind === 'unavailable') {
+      this.empty(root.createDiv({ cls: 'ai-linzi-dashboard-panel' }), calendarUnavailableText(entry.reason))
+      return
+    }
+
+    const nav = root.createDiv({ cls: 'ai-linzi-dashboard-cal-nav' })
+    const step = (label: string, aria: string, target: string) => {
+      const button = nav.createEl('button', { text: label, attr: { 'aria-label': aria } })
+      button.onclick = () => this.showCalendarMonth(target)
+    }
+    step('‹', '上个月', shiftMonth(month, -1))
+    nav.createEl('strong', { text: monthLabel(month) })
+    step('›', '下个月', shiftMonth(month, 1))
+    const current = isoToday().slice(0, 7)
+    if (month !== current) step('本月', '回到本月', current)
+    const go = nav.createEl('button', { text: '去 OPC 工作台 ↗', cls: 'ai-linzi-dashboard-cal-go' })
+    go.onclick = () => this.openOpc(`/island/work/content/calendar?m=${month}`)
+
+    if (this.calendarErrors.has(month)) {
+      root.createDiv({ text: entry ? '刚才重新读取没成功，先显示上一次读到的日历。' : '发布日历暂时读不到，请检查网络后点「↻ 刷新」。', cls: 'ai-linzi-dashboard-hint' })
+    }
+    if (!entry) {
+      if (!this.calendarErrors.has(month)) this.empty(root, '正在读取 OPC 工作台的发布日历…')
+      return
+    }
+    this.renderCalendarGrid(root, entry.data)
+  }
+
+  private renderCalendarGrid(root: HTMLElement, data: OpcCalendar) {
+    const legend = root.createDiv({ cls: 'ai-linzi-dashboard-cal-legend' })
+    legend.createSpan({ text: `已发 ${data.published} 条`, cls: 'is-published' })
+    legend.createSpan({ text: `计划 ${data.planned} 条`, cls: 'is-planned' })
+    legend.createSpan({ text: '按平台计次 · 发到平台后，用 AI霖子浏览器插件同步一次就会出现' })
+    if (data.syncFailed) root.createDiv({ text: '平台同步记录暂时读不到，目前只显示 OPC 里的稿件。', cls: 'ai-linzi-dashboard-hint' })
+    else if (data.pending.length) root.createDiv({ text: `今天还没同步：${data.pending.join('、')}。同步后点「↻ 刷新」。`, cls: 'ai-linzi-dashboard-hint' })
+
+    const grid = root.createDiv({ cls: 'ai-linzi-dashboard-cal-scroll' }).createDiv({ cls: 'ai-linzi-dashboard-cal' })
+    for (const name of '一二三四五六日') grid.createDiv({ text: `周${name}`, cls: 'ai-linzi-dashboard-cal-weekday' })
+    for (const day of data.days) {
+      const cell = grid.createDiv({ cls: `ai-linzi-dashboard-cal-day${day.inMonth ? '' : ' is-out'}${day.day === data.today ? ' is-today' : ''}` })
+      const total = day.events.reduce((n, event) => n + event.statuses.length, 0)
+      const head = cell.createDiv({ cls: 'ai-linzi-dashboard-cal-date' })
+      head.createSpan({ text: day.inMonth ? String(Number(day.day.slice(8))) : `${Number(day.day.slice(5, 7))}/${Number(day.day.slice(8))}` })
+      if (total) head.createSpan({ text: `${total} 条` })
+      const expanded = this.calendarOpen.has(day.day)
+      for (const event of expanded ? day.events : day.events.slice(0, 3)) {
+        const tile = cell.createEl('button', { cls: 'ai-linzi-dashboard-cal-event', attr: { title: eventTip(event), 'aria-label': eventTip(event) } })
+        tile.createSpan({ text: event.title, cls: 'ai-linzi-dashboard-cal-title' })
+        const icons = tile.createSpan({ cls: 'ai-linzi-dashboard-cal-icons' })
+        for (const status of event.statuses) this.opcIcon(icons, status.platform, status.planned)
+        tile.onclick = () => this.openOpc(eventPath(event))
+      }
+      if (day.events.length > 3) {
+        const more = cell.createEl('button', { text: expanded ? '收起' : `还有 ${day.events.length - 3} 篇`, cls: 'ai-linzi-dashboard-cal-more', attr: { 'aria-expanded': String(expanded) } })
+        more.onclick = () => {
+          if (expanded) this.calendarOpen.delete(day.day)
+          else this.calendarOpen.add(day.day)
+          this.render()
+        }
+      }
+    }
+    if (data.published + data.planned === 0) this.empty(root, '这个月还没有发布或排期记录。')
+  }
+
+  private openOpc(path: string) {
+    window.open(opcLink(this.plugin.settings.serverUrl, path))
   }
 
   private renderData(root: HTMLElement, records: ContentRecord[]) {
@@ -897,9 +699,9 @@ export class ContentDashboardView extends ItemView {
     this.renderOpcTop(root, data)
   }
 
-  private opcIcon(parent: HTMLElement, platform: string) {
+  private opcIcon(parent: HTMLElement, platform: string, planned = false) {
     const icon = OPC_PLATFORM_ICON[platform] ?? { text: '·', cls: 'other' }
-    parent.createSpan({ text: icon.text, cls: `ai-linzi-dashboard-platform-icon is-${icon.cls}` })
+    parent.createSpan({ text: icon.text, cls: `ai-linzi-dashboard-platform-icon is-${icon.cls}${planned ? ' is-planned' : ''}` })
   }
 
   private renderOpcAccount(parent: HTMLElement, account: OpcContentAccount, data: OpcContentMetrics) {
@@ -1026,78 +828,6 @@ export class ContentDashboardView extends ItemView {
         new Notice(error instanceof Error ? error.message : '截图识别失败，请稍后重试')
       }
     })
-  }
-
-  private async editContentMetrics(record: ContentRecord, platform: PlatformId, button: HTMLButtonElement) {
-    const result = await new ContentMetricsModal(this.app, platform, record.platforms[platform]).result
-    if (!result) return
-    const file = this.app.vault.getAbstractFileByPath(record.filePath)
-    if (!(file instanceof TFile)) {
-      new Notice('这篇内容的笔记已经不存在')
-      return
-    }
-    button.disabled = true
-    try {
-      const label = PLATFORM_LABELS[platform]
-      const viewLabel = platform === 'wechat' || platform === 'xiaohongshu' ? '阅读' : '播放'
-      await this.app.fileManager.processFrontMatter(file, (fm: Record<string, unknown>) => {
-        fm[`${label}${viewLabel}`] = result.views
-        fm[`${label}互动`] = result.engagement
-        fm[`${label}涨粉`] = result.followersGained
-      })
-      new Notice(`✅ ${label}单篇数据已保存到本地笔记`)
-      this.render()
-    } finally {
-      button.disabled = false
-    }
-  }
-
-  private async updatePlatformStatus(record: ContentRecord, platform: PlatformId, button: HTMLButtonElement) {
-    const result = await new PlatformStatusModal(this.app, platform, record.platforms[platform]).result
-    if (!result) return
-    const file = this.app.vault.getAbstractFileByPath(record.filePath)
-    if (!(file instanceof TFile)) {
-      new Notice('这篇内容的笔记已经不存在')
-      return
-    }
-    button.disabled = true
-    try {
-      await this.app.fileManager.processFrontMatter(file, (fm: Record<string, unknown>) => {
-        fm[statusField(platform)] = stageToStoredStatus(platform, result.stage)
-        if (platform === 'shipinhao') fm['视频状态'] = stageToStoredStatus(platform, result.stage)
-        if (result.stage === 'ready') {
-          fm[generatedDateField(platform)] = result.date
-          delete fm[publishedDateField(platform)]
-        } else if (result.stage === 'published') {
-          fm[publishedDateField(platform)] = result.date
-          if (result.url) fm[urlField(platform)] = result.url
-          else delete fm[urlField(platform)]
-          if (platform === 'wechat') {
-            fm['状态'] = '已正式发布'
-            fm['发布日期'] = result.date
-            if (result.url) fm['发布链接'] = result.url
-          }
-        } else {
-          delete fm[publishedDateField(platform)]
-          delete fm[urlField(platform)]
-        }
-      })
-      new Notice(`✅ ${PLATFORM_LABELS[platform]}状态已更新；不会自动发布到平台`)
-      this.render()
-    } finally {
-      button.disabled = false
-    }
-  }
-
-  private async runRecordAction(record: ContentRecord, action: () => Promise<void>, button: HTMLButtonElement) {
-    button.disabled = true
-    try {
-      if (!(await this.openRecord(record))) return
-      await action()
-      this.render()
-    } finally {
-      button.disabled = false
-    }
   }
 
   private async openRecord(record: ContentRecord): Promise<TFile | null> {

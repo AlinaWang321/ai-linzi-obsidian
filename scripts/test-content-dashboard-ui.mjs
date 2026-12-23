@@ -4,13 +4,14 @@ import { readFile } from 'node:fs/promises'
 const source = await readFile(new URL('../src/content-dashboard.ts', import.meta.url), 'utf8')
 const styles = await readFile(new URL('../styles.css', import.meta.url), 'utf8')
 
-for (const label of ['发布矩阵', '创作管线', '数据分析', '公众号', '小红书', '视频号', '抖音']) {
+for (const label of ['发布日历', '数据分析']) {
   assert.match(source, new RegExp(label), `missing dashboard label: ${label}`)
 }
-
-for (const lane of ['选题库', '草稿', '制作中', '分发中', '已发完']) {
-  assert.match(source, new RegExp(lane), `missing pipeline lane: ${lane}`)
+// 2026-12-23 Alina：内容板块以 OPC 工作台为主，插件删掉发布矩阵和创作管线
+for (const gone of ['发布矩阵', '创作管线', 'PlatformStatusModal', 'updatePlatformStatus']) {
+  assert.doesNotMatch(source, new RegExp(gone), `should be removed: ${gone}`)
 }
+assert.doesNotMatch(styles, /ai-linzi-dashboard-(matrix|pipeline)/)
 
 assert.match(source, /📷 截图导入数据/)
 assert.match(source, /chooseComputerAiImageReferences/)
@@ -26,8 +27,8 @@ assert.match(source, /refresh\.disabled = this\.headerAction !== null/)
 assert.match(source, /newTopic\.disabled = this\.headerAction !== null/)
 
 for (const selector of [
-  '.ai-linzi-dashboard-matrix',
-  '.ai-linzi-dashboard-pipeline',
+  '.ai-linzi-dashboard-cal-day',
+  '.ai-linzi-dashboard-platform-icon.is-planned',
   '.ai-linzi-dashboard-account-grid',
   '.ai-linzi-dashboard-top-list',
   '.ai-linzi-dashboard-header-feedback.is-visible',
@@ -37,9 +38,9 @@ for (const selector of [
   assert.equal(styles.includes(selector), true, `missing dashboard style: ${selector}`)
 }
 
-// 2026-12-18：打开默认数据分析，页签顺序 数据分析 → 发布矩阵 → 创作管线
+// 打开默认数据分析，页签顺序 数据分析 → 发布日历
 assert.match(source, /private mode: DashboardMode = 'data'/)
-assert.match(source, /\['data', '数据分析'\],\s*\['matrix', '发布矩阵'\],\s*\['pipeline', '创作管线'\]/)
+assert.match(source, /\['data', '数据分析'\],\s*\['calendar', '发布日历'\],\s*\]/)
 // 0.7.129：数据分析优先读 OPC 工作台（只读），读不到照旧本地
 assert.match(source, /\/api\/plugin\/v1\/content-metrics/)
 assert.match(source, /parseOpcContentResponse/)
@@ -51,5 +52,8 @@ assert.doesNotMatch(source, /content-metrics['`][^)]*method: 'POST'/)
 for (const selector of ['.ai-linzi-dashboard-account-grid.is-opc', '.ai-linzi-dashboard-hint.is-opc.is-stale', '.ai-linzi-dashboard-platform-icon.is-bilibili', '.ai-linzi-dashboard-platform-icon.is-youtube', '.ai-linzi-dashboard-platform-icon.is-x']) {
   assert.equal(styles.includes(selector), true, `missing OPC data style: ${selector}`)
 }
+
+assert.match(source, /\/api\/plugin\/v1\/content-calendar\?month=/)
+assert.doesNotMatch(source, /content-calendar[^\n]*method:/)
 
 console.log('content dashboard UI contract tests passed')

@@ -58,6 +58,8 @@ export const OPC_PLATFORM_ICON: Record<string, { text: string; cls: string }> = 
   bilibili: { text: 'B', cls: 'bilibili' },
   youtube: { text: 'Y', cls: 'youtube' },
   x: { text: 'X', cls: 'x' },
+  moments: { text: '友', cls: 'moments' },
+  site: { text: '网', cls: 'site' },
 }
 
 /** 看板原有 4 个平台 id → OPC 平台 key（判断哪个本地平台在 OPC 里还没有数据） */

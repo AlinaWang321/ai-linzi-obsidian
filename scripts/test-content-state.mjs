@@ -138,7 +138,6 @@ const planned = state.deriveContentRecord({
     小红书状态: '计划中',
   },
 })
-assert.equal(state.pipelineLane(planned), 'distribution')
 assert.deepEqual(state.publishedDates(planned), ['2026-07-21'])
 
 const published = state.deriveContentRecord({

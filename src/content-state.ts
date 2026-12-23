@@ -12,7 +12,6 @@ export type VideoStatus = '不适用' | '未开始' | '计划中' | '已生成�
 export type XiaohongshuStatus = '不适用' | '未开始' | '计划中' | '已生成小红书图文' | '小红书已发布'
 export type DouyinStatus = '不适用' | '未开始' | '计划中' | '已生成抖音内容' | '抖音已发布'
 export type BoardLane = 'topic' | 'write' | 'format' | 'draftbox' | 'published'
-export type PipelineLane = 'topic' | 'draft' | 'production' | 'distribution' | 'done'
 export type PlatformId = 'wechat' | 'xiaohongshu' | 'shipinhao' | 'douyin'
 export type DistributionStage = 'not-applicable' | 'unplanned' | 'planned' | 'ready' | 'published'
 
@@ -417,18 +416,6 @@ export function boardLane(record: ContentRecord): BoardLane | null {
   return record.hasLocalImages ? 'format' : 'write'
 }
 
-export function pipelineLane(record: ContentRecord): PipelineLane {
-  const states = PLATFORM_IDS.map((id) => record.platforms[id].stage)
-  const published = states.filter((stage) => stage === 'published').length
-  const remaining = states.filter((stage) => stage === 'planned' || stage === 'ready').length
-  if (published > 0 && remaining > 0) return 'distribution'
-  if (published > 0) return 'done'
-  if (record.kind === '选题' && record.contentStage === '待写选题') return 'topic'
-  const channelProduction = record.platforms.xiaohongshu.stage === 'ready' || record.platforms.shipinhao.stage === 'ready' || record.platforms.douyin.stage === 'ready'
-  if (record.hasLocalImages || record.contentStage === '制作中' || channelProduction) return 'production'
-  return 'draft'
-}
-
 export function publishedDates(record: ContentRecord): string[] {
   return PLATFORM_IDS.map((id) => record.platforms[id].publishedDate).filter(Boolean)
 }
@@ -444,23 +431,6 @@ export function parseLocalDate(value: string): Date | null {
 export function isDateInRange(value: string, start: Date, endExclusive: Date): boolean {
   const date = parseLocalDate(value)
   return Boolean(date && date >= start && date < endExclusive)
-}
-
-export function consecutivePublishDays(records: ContentRecord[]): number {
-  const dates = [...new Set(records.flatMap(publishedDates))].sort().reverse()
-  if (dates.length === 0) return 0
-  let streak = 1
-  let cursor = parseLocalDate(dates[0])
-  if (!cursor) return 0
-  for (const value of dates.slice(1)) {
-    const next = parseLocalDate(value)
-    if (!next) continue
-    const diff = Math.round((cursor.getTime() - next.getTime()) / 86_400_000)
-    if (diff !== 1) break
-    streak++
-    cursor = next
-  }
-  return streak
 }
 
 export function canonicalContentFields(args: {
