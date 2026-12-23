@@ -54,6 +54,8 @@ interface CloudDashboard {
   balance: number
   crm: CloudCrm | null
   crmReason: string | null
+  /** 2026-12-22 负责人设置了看不到经营金额的团队成员；此时服务端金额一律给 0（老后端没有这个字段） */
+  amountsHidden?: boolean
   tasks: CloudTask[]
   overdueTasks?: CloudTask[]
   judgment: { text: string; date: string } | null
@@ -194,6 +196,11 @@ export function scanLocalStats(plugin: AiLinziPlugin): LocalStats {
 function fmtAmount(cny: number): string {
   if (cny >= 10000) return `¥${(cny / 10000).toFixed(cny >= 1_000_000 ? 0 : 1)}万`
   return `¥${cny.toLocaleString('zh-CN')}`
+}
+
+/** 经营汇总金额：看不到金额的团队成员显示 🔒，不能把服务端给的 0 写成「¥0」。单笔成交不走这里，照常显示 */
+function cockpitAmount(cny: number, hidden: boolean | undefined): string {
+  return hidden ? '🔒' : fmtAmount(cny)
 }
 
 const TASK_SOURCE_LABEL: Record<string, string> = {
@@ -526,6 +533,7 @@ export class CockpitView extends ItemView {
     head.createSpan({ text: '经营循环', cls: 'ai-linzi-cockpit-card-title' })
     head.createSpan({ text: '从内容到复购，你的生意是一条河', cls: 'ai-linzi-cockpit-card-cap' })
     const crm = this.cloud?.crm
+    const hidden = this.cloud?.amountsHidden
     const flow = card.createDiv({ cls: 'ai-linzi-cockpit-flow' })
     const node = (
       value: string,
@@ -543,16 +551,17 @@ export class CockpitView extends ItemView {
       const delta = crm.thisMonth.new - crm.lastMonth.new
       node(String(crm.thisMonth.new), '本月新增线索', 'sea', delta === 0 ? '与上月持平' : `${delta > 0 ? '▲' : '▼'} ${Math.abs(delta)} vs 上月`)
       node(String(crm.thisMonth.consults), '本月咨询', 'jade')
-      node(`${crm.thisMonth.deals} 单`, '本月成交', 'jade', fmtAmount(crm.thisMonth.amount))
+      node(`${crm.thisMonth.deals} 单`, '本月成交', 'jade', cockpitAmount(crm.thisMonth.amount, hidden))
       node(String(crm.stageCounts['delivering'] ?? 0), '交付中', 'gold')
       const rev = flow.createDiv({ cls: 'ai-linzi-cockpit-rev' })
+      if (hidden) rev.setAttribute('title', '负责人设置了团队成员看不到经营金额')
       rev.createDiv({ text: '今年总营收 ☁️', cls: 'ai-linzi-cockpit-node-label' })
-      rev.createDiv({ text: fmtAmount(crm.ytdAmount), cls: 'ai-linzi-cockpit-rev-num' })
-      rev.createDiv({ text: `本月 ${fmtAmount(crm.thisMonth.amount)}`, cls: 'ai-linzi-cockpit-node-sub' })
+      rev.createDiv({ text: cockpitAmount(crm.ytdAmount, hidden), cls: 'ai-linzi-cockpit-rev-num' })
+      rev.createDiv({ text: `本月 ${cockpitAmount(crm.thisMonth.amount, hidden)}`, cls: 'ai-linzi-cockpit-node-sub' })
       // 2026-12-17 续费单独统计：今年有续费才写一行「其中续费」
       const ry = crm.renewals?.thisYear
       if (ry && ry.deals > 0) {
-        rev.createDiv({ text: `其中续费 ${fmtAmount(ry.amount)}（${ry.deals} 笔）`, cls: 'ai-linzi-cockpit-node-sub' })
+        rev.createDiv({ text: `其中续费 ${cockpitAmount(ry.amount, hidden)}（${ry.deals} 笔）`, cls: 'ai-linzi-cockpit-node-sub' })
       }
     } else {
       node('—', '本月新增线索', 'sea')
@@ -564,6 +573,7 @@ export class CockpitView extends ItemView {
   private renderLanes(root: HTMLElement, local: LocalStats) {
     const lanes = root.createDiv({ cls: 'ai-linzi-cockpit-lanes' })
     const crm = this.cloud?.crm
+    const hidden = this.cloud?.amountsHidden
 
     // ── 获客 · 水 ──
     const grow = lanes.createDiv({ cls: 'ai-linzi-cockpit-card ai-linzi-cockpit-lane is-sea' })
@@ -589,7 +599,7 @@ export class CockpitView extends ItemView {
 
     // ── 销售 · 木 ──
     const sell = lanes.createDiv({ cls: 'ai-linzi-cockpit-card ai-linzi-cockpit-lane is-jade' })
-    this.laneHead(sell, '销售', '生长成交 · 咨询变订单', crm ? fmtAmount(crm.thisMonth.amount) : '—', crm ? `本月成交 ${crm.thisMonth.deals} 单` : '本月成交')
+    this.laneHead(sell, '销售', '生长成交 · 咨询变订单', crm ? cockpitAmount(crm.thisMonth.amount, hidden) : '—', crm ? `本月成交 ${crm.thisMonth.deals} 单` : '本月成交')
     if (!this.cloudUnavailable(sell, 'CRM 客户管理是 Pro 功能。在网页版录入客户后，销售漏斗会在这里亮起来。')) {
       const c = crm as CloudCrm
       const firstTodo = c.todos.items.find((t) => t.overdue) ?? c.todos.items[0]
@@ -623,7 +633,7 @@ export class CockpitView extends ItemView {
       }
       convRow('咨询→成交转化率(本月)', pct(c.thisMonth.deals, c.thisMonth.consults))
       convRow('线索→成交转化率(本月)', pct(c.thisMonth.deals, c.thisMonth.new))
-      const avg = c.thisMonth.deals > 0 ? fmtAmount(Math.round(c.thisMonth.amount / c.thisMonth.deals)) : '—'
+      const avg = c.thisMonth.deals > 0 ? cockpitAmount(Math.round(c.thisMonth.amount / c.thisMonth.deals), hidden) : '—'
       this.footLine(sell, '当前漏斗(在库客户)', `本月客单均价 ${avg}`)
     }
 
