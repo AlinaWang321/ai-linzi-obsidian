@@ -367,6 +367,8 @@ import {
   buildArticleVideoLocalAiInstallPrompt,
   isBuiltInArticleVideoIntent,
   isArticleVideoPostProductionRevisionIntent,
+  normalizeArticleVideoFishModel,
+  type ArticleVideoFishModel,
   type ArticleVideoFormat,
   type ArticleVideoReviewState,
 } from './article-video-core'
@@ -489,7 +491,7 @@ interface AiLinziSettings {
   /** Article to Video 的 Fish Audio 音色；API Key 只存 SecretStorage。 */
   articleVideoFishVoiceId: string
   /** 仍只使用 Fish Audio；课堂默认免费模型，需要稳定生产时可切付费模型。 */
-  articleVideoFishModel: 's2.1-pro-free' | 's2.1-pro'
+  articleVideoFishModel: ArticleVideoFishModel
   /** 「AI霖子·今天的判断」按日缓存(免费但没必要一天生成多次) */
   cockpitJudgmentDate: string
   cockpitJudgmentText: string
@@ -523,7 +525,7 @@ const DEFAULT_SETTINGS: AiLinziSettings = {
   localSkillExecutionEnabled: false,
   wechatInboxFolder: '000_Inbox/微信收件箱',
   articleVideoFishVoiceId: '',
-  articleVideoFishModel: 's2.1-pro-free',
+  articleVideoFishModel: 's3-pro-free',
   cockpitJudgmentDate: '',
   cockpitJudgmentText: '',
   cockpitPartnerSteps: [],
@@ -1855,6 +1857,12 @@ export default class AiLinziPlugin extends Plugin {
       legacyAttachNoteDefault !== undefined ||
       legacyCleanChatDefaultsV1 !== undefined ||
       legacyWechatInboxEnabled !== undefined
+    // Fish Audio 已用 S3 接替 S2.1，且不会自动切换；旧选择在本机平移到同档新模型。
+    const fishModel = normalizeArticleVideoFishModel(this.settings.articleVideoFishModel)
+    if (this.settings.articleVideoFishModel !== fishModel) {
+      this.settings.articleVideoFishModel = fishModel
+      migrated = true
+    }
     // 学员正式版只连接 AI霖子官方后端，避免误按第三方教程把连接密钥和笔记
     // 发送到陌生服务器。localhost 仅保留给本机开发联调。
     if (
@@ -2105,7 +2113,7 @@ export default class AiLinziPlugin extends Plugin {
       ARTICLE_VIDEO_TTS_PROVIDER: 'fish',
       FISH_API_KEY: apiKey,
       FISH_AUDIO_VOICE_ID: voiceId,
-      FISH_AUDIO_MODEL: this.settings.articleVideoFishModel === 's2.1-pro' ? 's2.1-pro' : 's2.1-pro-free',
+      FISH_AUDIO_MODEL: normalizeArticleVideoFishModel(this.settings.articleVideoFishModel),
     }
   }
 
@@ -11140,14 +11148,14 @@ class AiLinziSettingTab extends PluginSettingTab {
 
     new Setting(containerEl)
       .setName('Fish Audio 模型')
-      .setDesc('课堂建议保留“免费开发模型”；需要稳定生产保障时再切换付费模型。')
+      .setDesc('课堂建议保留“免费模型”；需要稳定生产保障时再切换付费模型。')
       .addDropdown((dropdown) =>
         dropdown
-          .addOption('s2.1-pro-free', '免费开发模型（默认）')
-          .addOption('s2.1-pro', '付费生产模型')
+          .addOption('s3-pro-free', '免费模型 S3（默认）')
+          .addOption('s3-pro', '付费生产模型 S3')
           .setValue(this.plugin.settings.articleVideoFishModel)
           .onChange(async (value) => {
-            this.plugin.settings.articleVideoFishModel = value === 's2.1-pro' ? 's2.1-pro' : 's2.1-pro-free'
+            this.plugin.settings.articleVideoFishModel = normalizeArticleVideoFishModel(value)
             await this.plugin.saveSettings()
           }),
       )

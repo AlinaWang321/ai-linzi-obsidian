@@ -38,6 +38,7 @@ import {
   type ArticleVideoPronunciationOverride,
   type ArticleVideoScene,
   type ArticleVideoReviewState,
+  type ArticleVideoFishModel,
   type ArticleVideoSetupState,
   type ArticleVideoStoryboard,
   type ArticleVideoVoiceProvider,
@@ -59,7 +60,7 @@ export interface ArticleVideoPluginHost {
   settings: {
     outputFolder: string
     articleVideoFishVoiceId: string
-    articleVideoFishModel: 's2.1-pro-free' | 's2.1-pro'
+    articleVideoFishModel: ArticleVideoFishModel
   }
   rememberCurrentMarkdownFile(): TFile | null
   getFishAudioApiKey(): string
@@ -93,7 +94,7 @@ interface ArticleVideoRunOptions {
   voiceProvider: ArticleVideoVoiceProvider
   apiKey?: string
   voiceId?: string
-  model: 's2.1-pro-free' | 's2.1-pro'
+  model: ArticleVideoFishModel
   pronunciations: ArticleVideoPronunciationOverride[]
 }
 

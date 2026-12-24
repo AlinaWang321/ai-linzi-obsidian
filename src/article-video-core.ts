@@ -640,3 +640,10 @@ export function articleVideoHorizontalNumberLayout(value: string): { fontSize: n
     wide: visualWeight > 2.8,
   }
 }
+
+export type ArticleVideoFishModel = 's3-pro-free' | 's3-pro'
+
+/** 旧版保存的 S2.1 选择平移到 S3 同档：付费仍是付费，其余一律回到免费，绝不静默升成付费。 */
+export function normalizeArticleVideoFishModel(value: unknown): ArticleVideoFishModel {
+  return value === 's3-pro' || value === 's2.1-pro' ? 's3-pro' : 's3-pro-free'
+}

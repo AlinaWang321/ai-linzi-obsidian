@@ -25,6 +25,15 @@ await build({
 })
 const processCore = await import(pathToFileURL(processOutfile).href)
 
+for (const [saved, expected] of [
+  ['s2.1-pro-free', 's3-pro-free'],
+  ['s2.1-pro', 's3-pro'],
+  ['s3-pro-free', 's3-pro-free'],
+  ['s3-pro', 's3-pro'],
+  [undefined, 's3-pro-free'],
+  ['未知模型', 's3-pro-free'],
+]) assert.equal(core.normalizeArticleVideoFishModel(saved), expected, `Fish 模型平移：${saved}`)
+
 for (const value of [
   '用文章转短视频处理当前文章',
   '用 Article to Video 把这篇文章做成一分钟短视频',
