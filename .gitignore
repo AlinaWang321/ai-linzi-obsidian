@@ -5,3 +5,9 @@ dist/
 
 # 本地样片渲染产物，不进公开仓库
 sample-cards/
+
+# 内部开发文档只放私有仓库 AI-Alina 的 docs/Obsidian插件/，别提交到这个公开仓库
+docs/开发上下文*.md
+docs/20*.md
+docs/团队安装验收清单.md
+docs/assets/

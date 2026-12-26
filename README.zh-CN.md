@@ -189,7 +189,7 @@ Pro/Business 可以直接在主对话里要求生成或修改图片，不需要�
 
 ## 本地开发
 
-开发前必须完整阅读 [`docs/开发上下文.md`](docs/开发上下文.md)。其中的“公开插件只是薄客户端”和“插件历史单向同步”是不可放宽的安全边界。
+开发前先读 [`AGENTS.md`](AGENTS.md)。“公开插件只是薄客户端”和“插件历史单向同步”是不可放宽的安全边界。
 
 ```bash
 npm install
@@ -238,6 +238,5 @@ npm run check:marketplace # Obsidian 官方 lint 阻断项 + 市场包安全检�
 - 插件历史只读取和删除 `obsidian:` 命名空间；每条插件对话可单独删除，也可清空全部插件历史。网页端和微信端对话不会同步回插件，也不会被这些操作删除
 - AI 默认只在设置的产出文件夹新建内容；只有用户明确点击「更新当前笔记」「一键应用」或确认覆盖图片时才修改原文件
 - 服务端真相源：AI霖子 webapp `main` 分支 `/api/plugin/v1/*`
-- 产品方案真相源：Obsidian `04_Output/方案文档/㊙️2026.07.19_8月数字大脑训练营与AI霖子Obsidian插件_整合定稿方案.md`
 
-完整边界见 [`docs/data-storage.md`](docs/data-storage.md)，开发约束见 [`docs/开发上下文.md`](docs/开发上下文.md)。
+完整边界见 [`docs/data-storage.md`](docs/data-storage.md)，开发约束见 [`AGENTS.md`](AGENTS.md)。
