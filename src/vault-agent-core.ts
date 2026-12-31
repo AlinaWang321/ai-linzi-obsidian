@@ -2038,6 +2038,15 @@ export function withoutHonestDenial(answer: string): string {
     .join('')
 }
 
+/**
+ * AI 偶尔在回答首尾漏出内部标记（“我去核对一下…[/analysis]”）。不去掉，“只许诺没做事”的检查就认不出来。
+ * 只动首尾，正文中间的不碰。
+ */
+export function withoutChannelMarks(answer: string): string {
+  const mark = String.raw`(?:\[/?(?:analysis|commentary|final)\]|<\|[a-z_]{1,24}\|>)`
+  return answer.replace(new RegExp(`^(?:\\s*${mark})+\\s*|\\s*(?:${mark}\\s*)+$`, 'giu'), '')
+}
+
 /** 回答里有一段完整的、要插件去办的协议（生图、整理方案、新建笔记）；只有开头、或者文案里自己写的 <<< 不算。 */
 export function deliversProtocol(answer: string): boolean {
   return /<<<(AI_LINZI_(?!VAULT_STRUCTURE)[A-Z_]+|VAULT_[A-Z_]+|(?:新建|更新)(?:Skill|笔记|文件夹))(?:\s[^>\n]*)?>>>[^]+?<<<\1(?:_END|结束)>>>/u.test(answer)

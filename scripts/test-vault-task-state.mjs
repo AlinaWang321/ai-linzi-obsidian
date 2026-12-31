@@ -781,6 +781,8 @@ console.log('第13组 空承诺整段扫描（0.7.66）')
   assert.equal(core.vaultAutoAnswerRetryReason(core.withoutHonestDenial('这次没有读取你的笔记。开场白：大家好。'), false), undefined)
   for (const lie of ['我已经读取了你的笔记。', '我已经更新了你的笔记。', '我没有看别的，已经读取了你的笔记。', '我没看其他文件，但我更新了你的笔记。']) assert.equal(core.vaultAutoAnswerRetryReason(core.withoutHonestDenial(lie), false), 'missing_tool_use', lie)
   assert.equal(core.vaultAutoAnswerRetryReason(core.withoutHonestDenial('没有看你的笔记，已经按你给的资料写好了。'), false), undefined)
+  for (const [text, want] of [['我去核对一下。[/analysis]', '我去核对一下。'], ['[analysis] 好的<|end|>\n', '好的'], ['正文里写 [final] 不动，结束', '正文里写 [final] 不动，结束'], ['数组 a[0]', '数组 a[0]']]) assert.equal(core.withoutChannelMarks(text), want)
+  assert.equal(core.isOnlyFileErrand(core.withoutChannelMarks('我去核对一下当时和老许谈的具体约定。[/analysis]')), true)
   const image = '<<<AI_LINZI_IMAGE_REQUEST>>>\n{"prompt":"海报"}\n<<<AI_LINZI_IMAGE_REQUEST_END>>>'
   for (const [text, want] of [[image, true], ['好的\n<<<新建笔记 标题=周报>>>\n正文\n<<<新建笔记结束>>>', true], ['招聘啦！<<< 点击这里报名 >>>', false], ['<<<AI_LINZI_IMAGE_REQUEST>>>\n{', false], ['写好了', false]]) assert.equal(core.deliversProtocol(text), want, text)
   assert.equal(core.withoutLeakedThought('摘录规范原文并数条数', '第一条\n\nA vault read is not final until confirmed.\n\n共 1 条'), undefined)

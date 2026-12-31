@@ -304,6 +304,7 @@ import {
   endsWithFileErrand,
   isPromisedListOnly,
   deliversProtocol,
+  withoutChannelMarks,
   deniesNotes,
   withoutHonestDenial,
   worthSecondLook,
@@ -9614,7 +9615,7 @@ class ChatView extends ItemView {
         lastText = typeof data.text === 'string' ? data.text : ''
       }
       if (input.scene) {
-        lastText = completeBareSceneRead(normalizeVaultMarkers(lastText))
+        lastText = completeBareSceneRead(normalizeVaultMarkers(withoutChannelMarks(lastText)))
         if (isBlankAnswer(lastText, input.question)) lastText = ''
       }
       if (!lastText.trim()) {
