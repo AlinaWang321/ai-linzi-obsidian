@@ -334,24 +334,13 @@ assert.doesNotMatch(styles, /ai-linzi-vault-source-link/)
   const huge = { ...long, text: `${'前'.repeat(1100)}\n\n${'字'.repeat(1300)}陪跑费用` }
   const cut = core.searchVaultDocuments('陪跑费用', [huge], { ...short, broad: true })[0].excerpt
   assert.ok(cut.includes('陪跑费用') && cut.length <= 1200, '一段就超长时，截关键词前后')
-  // 名字出现很多次、不算稀有词时，只因为放宽才进候选的别的客户也不能留。
-  const many = [1, 2, 3].map((n) => note(`客户/甲方_${n}.md`, '甲方聊了聊。')).concat(note('客户/乙方咨询记录.md', '乙方考虑续约。'), note('产品/续费说明.md', '甲方续约按老价格。'))
-  const wideOnly = new Set(['客户/乙方咨询记录.md', '产品/续费说明.md'])
-  const kept = core.searchVaultDocuments('甲方 续约', many, { explicit: true, broad: true, wideOnly }).map((r) => r.filename)
-  assert.equal(kept.includes('乙方咨询记录.md'), false, '别的客户不能跟着出来')
-  assert.equal(kept.includes('续费说明.md'), true)
+  // 名字没写在任何标题里时，也不能把只提到另一个词的别的客户带出来。
+  const untitled = [note('生活/十月复盘.md', '十月搬了家。'), note('客户/记录01.md', '甲方十月续约。'), note('客户/乙方.md', '乙方十月准备离职。'), ...vault]
+  const kept = core.searchVaultDocuments('甲方 十月', untitled, { explicit: true, broad: true }).map((r) => r.filename)
+  assert.equal(kept.includes('乙方.md'), false)
+  assert.equal(kept.includes('记录01.md'), true)
   assert.match(core.searchVaultDocuments('陪跑费用', [long], { ...short, broad: true })[0].excerpt, /陪跑费用/, '片段短了也要带着写了关键词的那段')
 }
 assert.match(localSearch, /isConsultationCountQuestion\(query/, '数场次照用户原话算，不用补过月份的')
-{
-  // 经过真的索引：正文只有“陪跑涨到 12800”，没有“涨价”两个字，也要能当候选。
-  const built = await build({ entryPoints: ['src/vault-index-core.ts'], bundle: true, platform: 'node', format: 'esm', write: false })
-  const index = await import(`data:text/javascript;base64,${Buffer.from(built.outputFiles[0].text).toString('base64')}`)
-  const record = (text) => ({ state: 'ready', bloom: index.buildVaultIndexBloom(text) })
-  assert.equal(index.vaultIndexContentScore(record('陪跑涨到 12800'), '陪跑 涨价'), 0, '开关关着时和以前一样')
-  assert.ok(index.vaultIndexContentScore(record('陪跑涨到 12800'), '陪跑 涨价', true) > 0)
-  assert.equal(index.vaultIndexContentScore(record('今天买菜做饭'), '陪跑 涨价', true), 0)
-  assert.equal(index.vaultIndexContentScore(record('今天买菜做饭'), 'chatgpt 用法说明', true), 0)
-}
 
 console.log('vault search tests passed')

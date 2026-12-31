@@ -2031,20 +2031,18 @@ export function deniesNotes(question: string): boolean {
     /只(?:根据|用|按|看)[^,，。;；!?]{0,12}(?:对话|聊天|我(?:给|发|贴|说)|这段|下面)/u.test(text)
 }
 
-/** 去掉“这次没有读取你的笔记”这种如实说明的半句，剩下的照样查有没有谎称读过、写过。 */
+/** 只去掉“没有读取你的笔记”这几个字，同一句里的“已经更新了你的笔记”留着照样查。 */
 export function withoutHonestDenial(answer: string): string {
-  return (answer.match(/[^。！!?？,，;；\n]+[。！!?？,，;；\n]*/gu) ?? [])
-    .filter((clause) => !/(?:没有?|未|不会|不)(?:再|去)?(?:读取?|看|查看|翻|搜索?|检索|扫描|查|打开|访问|参考|使用|用)[^。！!?？,，;；\n]{0,24}(?:笔记|资料|文件|库|档案|文档|记录)/u.test(clause))
-    .join('')
+  return answer.replace(/(?:没有?|未|不会|不)(?:再|去)?(?:读取?|看|查看|翻|搜索?|检索|扫描|查|打开|访问|参考|使用|用)(?:(?!已|更新|修改|写入|保存|新建|创建)[^。！!?？,，;；()（）\n]){0,24}?(?:笔记|资料|文件|库|档案|文档|记录)/gu, '')
 }
 
 /**
- * AI 偶尔在回答首尾漏出内部标记（“我去核对一下…[/analysis]”）。不去掉，“只许诺没做事”的检查就认不出来。
- * 只动首尾，正文中间的不碰。
+ * AI 偶尔在回答末尾漏出内部的收尾标记（“我去核对一下…[/analysis]”）。不去掉，“只许诺没做事”的检查就认不出来。
+ * 只认末尾的收尾标记；用户问的就是这个标记、或者去掉就没内容了，原样返回。
  */
-export function withoutChannelMarks(answer: string): string {
-  const mark = String.raw`(?:\[/?(?:analysis|commentary|final)\]|<\|[a-z_]{1,24}\|>)`
-  return answer.replace(new RegExp(`^(?:\\s*${mark})+\\s*|\\s*(?:${mark}\\s*)+$`, 'giu'), '')
+export function withoutChannelMarks(question: string, answer: string): string {
+  const cleaned = answer.replace(/\s*(?:(?:\[\/(?:analysis|commentary|final)\]|<\|[a-z_]{1,24}\|>)\s*)+$/iu, '')
+  return !cleaned.trim() || /analysis|commentary|final|<\|/iu.test(question) ? answer : cleaned
 }
 
 /** 回答里有一段完整的、要插件去办的协议（生图、整理方案、新建笔记）；只有开头、或者文案里自己写的 <<< 不算。 */

@@ -9615,7 +9615,7 @@ class ChatView extends ItemView {
         lastText = typeof data.text === 'string' ? data.text : ''
       }
       if (input.scene) {
-        lastText = completeBareSceneRead(normalizeVaultMarkers(withoutChannelMarks(lastText)))
+        lastText = completeBareSceneRead(normalizeVaultMarkers(searchFirst() ? withoutChannelMarks(input.question, lastText) : lastText))
         if (isBlankAnswer(lastText, input.question)) lastText = ''
       }
       if (!lastText.trim()) {

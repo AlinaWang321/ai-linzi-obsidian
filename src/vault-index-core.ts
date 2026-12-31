@@ -2,7 +2,6 @@ import {
   buildVaultSearchTerms,
   isPathInsideFolder,
   isVaultSearchPathExcluded,
-  wholeQueryWords,
   type VaultSearchOptions,
 } from './vault-search-core'
 
@@ -40,8 +39,7 @@ export interface VaultIndexStatus {
 export interface RankedVaultIndexCandidate {
   path: string
   score: number
-  /** content-word：只因为放宽搜索、对上一个完整词才进来的。 */
-  reason: 'metadata' | 'content-index' | 'content-word'
+  reason: 'metadata' | 'content-index'
 }
 
 function normalizeText(value: string): string {
@@ -140,25 +138,14 @@ export function buildVaultIndexBloom(text: string): ArrayBuffer {
   return bytes.buffer
 }
 
-const WORD_ONLY_SCORE = 5
-
-export function vaultIndexContentScore(record: VaultIndexRecord, query: string, broad = false): number {
+export function vaultIndexContentScore(record: VaultIndexRecord, query: string): number {
   if (record.state !== 'ready' || record.bloom.byteLength !== VAULT_INDEX_BLOOM_BYTES) return 0
   const bytes = new Uint8Array(record.bloom)
   const terms = collectIndexTerms(query, 32).filter((term) => !GENERIC_INDEX_TERMS.has(term))
   if (terms.length === 0) return 0
   const matches = terms.filter((term) => bloomHasTerm(bytes, term)).length
   const minimum = terms.length === 1 ? 1 : Math.max(2, Math.ceil(Math.min(terms.length, 8) * 0.45))
-  if (matches < minimum) {
-    // 先找再写：有一个完整的词对得上就先留作候选，排在后面，由正文打分再定。
-    const hasWord = broad && wholeQueryWords(query).some((word) => {
-      // 三个字以上的中文词，索引里只有连着的两个字，逐对都在才算。
-      const pairsOnly = /^[\p{Script=Han}]{3,}$/u.test(word)
-      const parts = collectIndexTerms(word, 32).filter((term) => !pairsOnly || term !== word)
-      return !GENERIC_INDEX_TERMS.has(word) && parts.length > 0 && parts.every((term) => bloomHasTerm(bytes, term))
-    })
-    return hasWord ? WORD_ONLY_SCORE : 0
-  }
+  if (matches < minimum) return 0
   return matches * 10 + (matches / terms.length) * 20
 }
 
@@ -249,8 +236,8 @@ export function rankVaultContentIndexCandidates(
     if (!fileAllowed(file, options)) continue
     const record = records.get(file.path)
     if (!isVaultIndexRecordFresh(record, file) || !record) continue
-    const score = vaultIndexContentScore(record, query, options.broad === true)
-    if (score > 0) ranked.push({ path: file.path, score, reason: score === WORD_ONLY_SCORE ? 'content-word' : 'content-index' })
+    const score = vaultIndexContentScore(record, query)
+    if (score > 0) ranked.push({ path: file.path, score, reason: 'content-index' })
   }
   return ranked
     .sort((left, right) => right.score - left.score || left.path.localeCompare(right.path, 'zh-CN'))

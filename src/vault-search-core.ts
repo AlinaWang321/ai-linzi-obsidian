@@ -21,10 +21,8 @@ export interface VaultSearchOptions {
   nowMs?: number
   /** 只供 Agent 明确调用 vault_search 使用；允许“小B”这类短代号，自动预扫仍保持四字门槛。 */
   explicit?: boolean
-  /** 先找再写：正文提到了要找的那个词的也留着，不只留标题带这个词的。 */
+  /** 先找再写：正文把搜索词都提到了的也留着，不只留标题带这个词的。 */
   broad?: boolean
-  /** 只因为放宽才进候选的文件：对不上完整词就不留。 */
-  wideOnly?: ReadonlySet<string>
 }
 
 /** 用空格、标点隔开的完整词，不含拆出来的两个字；“谈薪技巧”拆出的“技巧”不能代表这次要找谁。 */
@@ -416,10 +414,7 @@ export function searchVaultDocuments(
     return pathCount > 0 && pathCount <= Math.max(2, Math.ceil(eligible.length * 0.01))
   })
 
-  // 标题里出现过的完整词。不看出现几次：一位客户有几十篇笔记时，名字就不算稀有词了，照样要对得上。
-  const mustMention = options.broad
-    ? wholeQueryWords(query).filter((word) => prepared.some((doc) => doc.title.includes(word) || doc.path.includes(word)))
-    : undefined
+  const mustMention = options.broad ? wholeQueryWords(query) : []
   const ranked = prepared
     .map((doc) =>
       scoreDocument(
@@ -431,7 +426,6 @@ export function searchVaultDocuments(
         rarePathTerms,
         querySignals,
         mustMention,
-        options.wideOnly?.has(doc.doc.path) === true,
       ),
     )
     .filter((item): item is ScoredDocument => Boolean(item && item.score >= 2.2))
@@ -499,16 +493,13 @@ function scoreDocument(
   totalDocs: number,
   rarePathTerms: string[],
   querySignals: QuerySignals,
-  mustMention?: string[],
-  wideOnly = false,
+  mustMention: string[],
 ): ScoredDocument | null {
   const { doc, title, path, headings, body } = prepared
   let score = 0
   let matchedTerms = 0
-  // 放宽只放给“标题里出现过的完整词全都提到”的：搜“林岚 谈薪”，只提到谈薪的别的客户不算。
-  const mentionsAll = Boolean(mustMention?.length) &&
-    (mustMention ?? []).every((word) => path.includes(word) || body.includes(word))
-  if (wideOnly && !mentionsAll) return null
+  // 放宽只放给搜索词全都提到的：搜“林岚 谈薪”，只提到谈薪的别的客户不算。
+  const mentionsAll = mustMention.length > 0 && mustMention.every((word) => path.includes(word) || body.includes(word))
 
   if (queryPhrase.length >= 3) {
     if (title.includes(queryPhrase)) score += 36
@@ -537,7 +528,7 @@ function scoreDocument(
     ).length
     if (rarePathMatches > 0) score += 180
     // 只留标题带这个词的，会把正文写着“陪跑涨到 12800”的价格笔记整篇丢掉（2026-12-31 真机跑出来的）。
-    // 不然正文写着“陪跑涨到 12800”的价格笔记会整篇丢掉（2026-12-31 真机跑出来的）。
+    // 不然正文写着“明年涨价，陪跑最多带 8 个人”的复盘会整篇丢掉（2026-12-31 真机跑出来的）。
     else if (!mentionsAll) score -= 40
   }
   if (querySignals.todayOrLatest) {
