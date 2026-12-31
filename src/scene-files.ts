@@ -475,3 +475,19 @@ export function findUnreadSceneClaim(input: {
   }
   return undefined
 }
+
+const titleKey = (text: string): string =>
+  text.normalize('NFKC').toLocaleLowerCase().replace(/[\s_\-—·.,，。、（）()《》「」“”"'的]/gu, '')
+
+/**
+ * “在明年的三件事里加一条”“何姐的跟进里补一句”没说是笔记，AI 会当成云端任务或客户管理去写。
+ * 库里正好有这个名字的笔记，就是要改那篇。点名说任务、待办、客户管理的不算。
+ */
+export function namedNoteToEdit(question: string, titles: string[]): string | undefined {
+  const text = question.normalize('NFKC').replace(/\s+/g, '')
+  if (text.length > 400 || /任务|待办|提醒我|客户管理|客户库|crm|工作台/iu.test(text)) return undefined
+  const named = /(?:^|[,，。;；!！?？:：])(?:请|麻烦|帮我|你|再|顺便)*(?:在|往|给|把|将)?([^,，。;；!！?？:：]{2,24}?)(?:这篇|那篇|这份|那份)?(?:笔记|文档)?(?:里面|里边|里|中|后面|末尾|最后).{0,40}?(?:加|补|添|写上|写进|改成|改为|改一下|删掉|去掉|换成)/u.exec(text)?.[1]
+  const key = named ? titleKey(named) : ''
+  if (key.length < 3) return undefined
+  return titles.find((title) => titleKey(title) === key) ?? titles.find((title) => titleKey(title).includes(key))
+}

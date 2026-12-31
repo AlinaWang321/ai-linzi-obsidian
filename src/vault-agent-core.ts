@@ -2018,6 +2018,40 @@ export function isOnlyFileErrand(answer: string): boolean {
     /^我(?:现在|这就|先|来|去|再)+(?:把|去|来)?(?:(?!建议)[^说讲答]){0,14}(?:看一下|看一遍|看看|看完|看.{0,8}(?:篇|份|表|档案|笔记|文件|资料|记录|附件|原文)|(?<!解)读|查|核对|核实|搜|翻|打开|找(?:一下|出来|到|全|齐)|找.{0,14}(?:档案|笔记|文件|资料|记录|附件|原文))/u.test(clauses[0])
 }
 
+/** 短回答里说“我先找找有没有相关记录”“我先找一下你之前的内容”。调用方确认过一次都没找，才算没做完。 */
+export function announcesLookup(answer: string): boolean {
+  const text = answer.normalize('NFKC').replace(/\s+/g, '')
+  return text.length <= 300 &&
+    /(?:^|[,。;!?—\-…])(?:那|好的?)?我(?:现在|这就|来|会|得|要)?(?:先|去)(?:去|来|在|从|帮你|把|到)?[^,。;!?你]{0,14}?(?:找找|找一下|找出|找到|搜|查一下|查查|查找|翻一下|翻翻|读一下|检索|核对)/u.test(text)
+}
+
+/** 他要的是一份写出来的东西，不是问一件旧事。 */
+export function asksForDraft(question: string): boolean {
+  const text = question.normalize('NFKC').replace(/\s+/g, '')
+  return /写|起草|草拟|拟一|设计|策划|方案|计划|文案|口播|大纲|准备|复盘/u.test(text) &&
+    !/写过|写的|什么时候|哪[篇份天个]|有没有|为什么|是怎么/u.test(text)
+}
+
+/** 只看了搜索片段就动笔，或者说完“再给你一版初稿”就停了：先把相关的读全再写。反问是哪一位的不算。 */
+export function draftedFromSnippets(question: string, answer: string): boolean {
+  const text = answer.normalize('NFKC').replace(/\s+/g, '')
+  if (text.length <= 280) return asksForDraft(question) && !/[?？][”」’"』)）]*$/u.test(text)
+  return true
+}
+
+/** AI 偶尔把自己盘算下一步的英文漏进回答（“user asks… Need read… tool call”）。用户要的英文内容不会写这些。 */
+const LEAKED_INTERNAL = /\btool calls?\b|\bmust call\b|\bread_note\b|\bvault_search\b|\bvault read\b|\bper (?:the )?rules\b|\bsystem prompt\b|\bnot final\b/giu
+const LEAKED_ASIDE = /\buser (?:asks|wants|asked|said)\b|\bneed (?:vault |to )?(?:read|call|search)\b/iu
+export function withoutLeakedThought(answer: string): string | undefined {
+  const parts = answer.split(/\n{2,}/u)
+  const at = parts.findIndex((part) => {
+    const letters = part.match(/[a-z]/giu)?.length ?? 0
+    return letters > part.length * 0.5 && new Set(part.match(LEAKED_INTERNAL)?.map((hit) => hit.toLowerCase())).size + (LEAKED_ASIDE.test(part) ? 1 : 0) >= 2 &&
+      part.search(LEAKED_INTERNAL) >= 0
+  })
+  return at < 0 ? undefined : parts.slice(0, at).join('\n\n').trim()
+}
+
 /**
  * 短回答里说自己看不到内容、不确定是哪份。
  * 只看句子分不出该不该催，所以调用方还要确认：上一问在库里找到过资料、这一问却什么都没查。

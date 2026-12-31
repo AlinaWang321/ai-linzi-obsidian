@@ -751,3 +751,25 @@ console.log('第13组 空承诺整段扫描（0.7.66）')
   // 插件未经模型请求预扫 Vault，违反市场审核承诺的边界。
   assert.equal(typeof core.extractVaultRescueQueries, 'undefined')
 }
+
+// 先找再写：说要去找却一次都没找、只看片段就动笔、把英文盘算漏给用户。
+{
+  for (const lookup of [
+    '我不想替你编一个动机——我先找找有没有相关记录。',
+    '小周，我先找一下你之前定过的简历小课内容和课程结构，再按每节课设计练习，避免练习和课程目标脱节。我会优先让练习围绕能力盘点来设计。',
+    '好的，我去翻翻你之前的稿子。', '我现在先搜你库里的案例，再动笔。',
+  ]) assert.equal(core.announcesLookup(lookup), true, lookup)
+  for (const real of [
+    '你先找一下上次的合同。', '机会成本，就是你选择做一件事时，放弃的那个最好选项。', '我先说结论：涨价可以，但先涨新客户。',
+    '面试时可以说：我先找到问题，再动手解决。', `我先找一下。${'这是正文。'.repeat(80)}`,
+  ]) assert.equal(core.announcesLookup(real), false, real)
+  for (const q of ['写一篇公众号，主题是空窗期怎么跟面试官讲', '帮我准备林岚谈薪那次咨询', '给何姐写一份陪跑方案', '以我平时写东西的风格，写一段讲简历的话', '帮我把这三个月做个复盘']) assert.equal(core.asksForDraft(q), true, q)
+  for (const q of ['我之前为什么决定不做训练营来着', '我什么时候答应何姐给方案的', '我有没有写过关于宠物殡葬的东西', '十月哪篇文章带来的咨询最多', '我是怎么讲空窗期的']) assert.equal(core.asksForDraft(q), false, q)
+  assert.equal(core.draftedFromSnippets('写一篇公众号，主题是空窗期', '先把空窗期和你的方法对齐，再给你一版能直接改的初稿。'), true)
+  assert.equal(core.draftedFromSnippets('给李薇写一份求职方案', '我查到两位李薇，你要写哪一位的求职方案？'), false)
+  assert.equal(core.draftedFromSnippets('我跟老许是怎么谈的分成', '你推荐的人入职后，老许付你首月薪水的 10%。'), false)
+  const leaked = '我用阿哲的案例来写，发布前你再核对一下。\n\nOops explicit user asks write Xiaohongshu, no matching skill per rules. Need vault read due public content. Must call read_note, not final.'
+  assert.equal(core.withoutLeakedThought(leaked), '我用阿哲的案例来写，发布前你再核对一下。')
+  for (const fine of ['好的，译文如下：\n\nWe need to read the contract before the meeting. The user asks for a refund in most cases.', 'Hi, thank you for your time today.', '普通中文回答。'])
+    assert.equal(core.withoutLeakedThought(fine), undefined, fine)
+}

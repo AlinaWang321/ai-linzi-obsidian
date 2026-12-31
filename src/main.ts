@@ -13,6 +13,7 @@ import {
   sceneFileTitle,
   distinctSceneTitles,
   mentionsSceneFile,
+  namedNoteToEdit,
   previousNotePath,
   relateToLastTurn,
   sceneForApi,
@@ -271,6 +272,7 @@ import {
   isCloudToolsTurnRequest,
   isVaultBatchTask,
   isVaultNativeTurnRequest,
+  VAULT_NATIVE_TURN_MARKER,
   limitVaultAgentToolCalls,
   localSkillAnswerRetryReason,
   requiresWebSearchNativeRouting,
@@ -301,6 +303,9 @@ import {
   answerHasNumber,
   endsWithFileErrand,
   isPromisedListOnly,
+  announcesLookup,
+  draftedFromSnippets,
+  withoutLeakedThought,
   asksUserForContent,
   admitsMissingContent,
   isOnlyFileErrand,
@@ -8030,6 +8035,7 @@ class ChatView extends ItemView {
         : undefined
     }
     let sceneReminded = false
+    let leakReminded = false
     let countReminded = false
     let deferredReminders = 0
     let errandReminders = 0
@@ -9600,6 +9606,14 @@ class ChatView extends ItemView {
       // E2E)：创建档案后用户说「继续」进入 CRM 登记，续跑轮继承 organize 意图，
       // 旧门禁把标记当普通文字→强制要 Vault 方案→模型在本地瞎搜「CRM」直到撞
       // 轮次上限。标记本身就是模型对「本轮目的=云端写入」的判断，与意图来源无关。
+      if (
+        round === 0 && nativeAvailable && !nativeChannelFailed && intent === 'auto' &&
+        isCloudToolsTurnRequest(lastText) && this.plugin.searchFirstCached() &&
+        namedNoteToEdit(input.question, this.app.vault.getMarkdownFiles().map((file) => file.basename))
+      ) {
+        // 他说的就是库里那篇笔记，不是云端任务或客户管理。
+        lastText = VAULT_NATIVE_TURN_MARKER
+      }
       if (isCloudToolsTurnRequest(lastText)) {
         const requiredSourceReads = requiredVaultReadsBeforeCloudTurn(input.question)
         const completedSourceReads = completedVaultReadCount(toolResults)
@@ -9941,6 +9955,16 @@ class ChatView extends ItemView {
           pendingRetryReason = stalled ?? pendingRetryReason
           continue
         }
+        // 把自己盘算下一步的英文漏进回答的：重来一次，再犯就只留前面写给用户的话。
+        const cleaned = input.scene && !plan.plan ? withoutLeakedThought(lastText) : undefined
+        if (cleaned !== undefined) {
+          if (!leakReminded && round < maxRounds - 1) {
+            leakReminded = true
+            pendingRetryReason = 'deferred_answer'
+            continue
+          }
+          if (cleaned) lastText = cleaned
+        }
         if (intent === 'answer' || intent === 'auto') {
           // 只说“我先看一下”就停下的：整段都是这句最多提醒两次，只是收尾这样说提醒一次。
           // 上一问在库里找到过资料，这一问却一份都没查。
@@ -9948,7 +9972,8 @@ class ChatView extends ItemView {
           const errandLimit = !input.scene ? 0
             : isOnlyFileErrand(lastText) ? 2
             : endsWithFileErrand(lastText) || isPromisedListOnly(lastText) ||
-              (foundBefore && toolResults.length === 0 && asksUserForContent(lastText)) ? 1 : 0
+              (foundBefore && toolResults.length === 0 && asksUserForContent(lastText)) ||
+              (this.plugin.searchFirstCached() && toolResults.length === 0 && announcesLookup(lastText)) ? 1 : 0
           const flagged =
             vaultAutoAnswerRetryReason(lastText, toolResults.length > 0) ??
             vaultAnswerRetryReason(input.question, lastText) ??
@@ -10012,7 +10037,11 @@ class ChatView extends ItemView {
           const skippedCurrent = current && known.size === 0 && !ledger.usedSearch() &&
             namesCurrentNote(input.question) && !refusesCurrentNote(input.question) &&
             resolveCurrentNoteReference(input.question, false) !== 'none'
-          if ((claimed || skippedCurrent || overclaimed) && !sceneReminded && round < maxRounds - 1 && !toolBudgetExhausted) {
+          // 搜到了、一份都没读全就动笔的，提醒一次先读；只问一件旧事、片段里就有答案的不催。
+          const snippetsOnly = this.plugin.searchFirstCached() && !batchMode && !toolBudgetExhausted &&
+            ledger.usedSearch() && !ledger.deliveredAnything() && !ledger.toReceipt().searchedNothing &&
+            draftedFromSnippets(input.question, lastText)
+          if ((claimed || skippedCurrent || overclaimed || snippetsOnly) && !sceneReminded && round < maxRounds - 1 && !toolBudgetExhausted) {
             sceneReminded = true
             pendingRetryReason = 'scene_unread'
             continue
