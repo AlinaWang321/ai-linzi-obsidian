@@ -304,6 +304,7 @@ import {
   endsWithFileErrand,
   isPromisedListOnly,
   deliversProtocol,
+  stopsAtNextStep,
   withoutChannelMarks,
   deniesNotes,
   withoutHonestDenial,
@@ -10009,7 +10010,8 @@ class ChatView extends ItemView {
           const errandLimit = !input.scene ? 0
             : isOnlyFileErrand(lastText) ? 2
             : endsWithFileErrand(lastText) || isPromisedListOnly(lastText) ||
-              (foundBefore && toolResults.length === 0 && asksUserForContent(lastText)) ? 1 : 0
+              (foundBefore && toolResults.length === 0 && asksUserForContent(lastText)) ||
+              (searchFirst() && !deliversProtocol(lastText) && stopsAtNextStep(lastText)) ? 1 : 0
           // 写东西、问自己的事，却一次都没去库里找：让 AI 再判断一次，只问一次。
           const secondLook = searchFirst() && !lookupNudged && !deliversProtocol(lastText) && !mutationAsk && !plan.plan && !taskContinuation &&
             toolResults.length === 0 && !ledger.deliveredAnything() && round < maxRounds - 2 &&

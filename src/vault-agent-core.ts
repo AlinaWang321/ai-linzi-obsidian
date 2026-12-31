@@ -2057,6 +2057,18 @@ export function announcesLookup(answer: string): boolean {
     /(?:^|[,。;!?—\-…])(?:那|好的?)?我(?:现在|这就|来|会|得|要)?(?:先|去)(?:去|来|在|从|帮你|把|到)?[^,。;!?你]{0,14}?(?:找找|找一下|找出|找到|搜|查一下|查查|查找|翻一下|翻翻|读一下|检索|核对)/u.test(text)
 }
 
+/**
+ * 短回答一开口就是“我去核一下何姐的跟进记录”“我先把林岚的进展和方法对齐一下”：只报了下一步，没有交出东西。
+ * 认的是开头这句的样子，不靠列举动词；先说结论、先问一句、先给一版的不算。认错了只是多走一步。
+ */
+export function stopsAtNextStep(answer: string): boolean {
+  const text = answer.normalize('NFKC').replace(/[\s*]+/g, '')
+  if (text.length > 200 || /[?？][”」’"』)）]*$/u.test(text)) return false
+  const first = /^(?:(?:好的?|行|可以|没问题|收到|明白|[^,。!?;:]{1,4})[,。!])?(?:那)?我(?:现在|这就|马上)?(?:先|去|来|再|这就|马上)([^。!?;…]*)/u.exec(text)?.[1]
+  return first !== undefined && !/^(?:说|讲|问|给你|直接给|回答|坦白|声明|提醒|抛|亮|表个?态|认个?错)/u.test(first) &&
+    /一下|一遍|一轮|出来|清楚|找|查|搜|读|看|翻|核|整理|梳理|对齐|确认|调|拉/u.test(first)
+}
+
 /** “我这里没有这段记录”“你没跟我说过”“不能瞎猜”。调用方确认过一次都没找，才让 AI 再判断一次。 */
 export function deniesRecord(answer: string): boolean {
   const text = answer.normalize('NFKC').replace(/[\s*]+/g, '').slice(0, 200)
