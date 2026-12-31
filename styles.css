@@ -812,6 +812,16 @@
   overflow-wrap: anywhere;
 }
 
+.ai-linzi-read-receipt a {
+  color: inherit;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.ai-linzi-read-receipt a:hover {
+  color: var(--text-accent);
+}
+
 .ai-linzi-history-cut {
   display: flex;
   align-items: center;

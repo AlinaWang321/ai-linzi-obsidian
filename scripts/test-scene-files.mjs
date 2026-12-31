@@ -175,6 +175,16 @@ assert.equal(format([page('a/扫描件.pdf', 0, 0, 0)]), '《扫描件.pdf》里
 const search = { callId: 's', name: 'vault_search', ok: true, output: JSON.stringify({ matches: [{ path: 'a/甲.md', excerpt: 'e' }, { path: 'a/丁.md', excerpt: 'e' }] }) }
 assert.equal(format([search]), '只看了《甲》《丁》的片段，没读全文')
 assert.equal(format([search, page('a/甲.md', 0, 5, 5)]), '读了《甲》全文 · 只看了《丁》的片段，没读全文')
+const nothing = { callId: 'n', name: 'vault_search', ok: true, output: JSON.stringify({ matches: [] }) }
+assert.equal(format([nothing]), '在库里找过，没找到相关的笔记')
+assert.equal(format([nothing, page('a/甲.md', 0, 5, 5)]), '读了《甲》全文', '换个说法找到了，就不说没找到')
+assert.equal(format([{ ...nothing, ok: false }]), '这次直接回答，没有读文件', '搜索报错不算找过')
+{
+  const ledger = new receipt.ReadLedger()
+  ledger.absorb([page('a/甲.md', 0, 5, 5), search])
+  const parts = receipt.readReceiptParts(ledger.toReceipt())
+  assert.deepEqual(parts.filter((part) => part.path), [{ text: '《甲》', path: 'a/甲.md' }, { text: '《丁》', path: 'a/丁.md' }], '标题带着路径，点开的就是读过的那份')
+}
 assert.equal(format([{ callId: 'f', name: 'read_note', ok: false, output: '没有找到' }]), '这次直接回答，没有读文件')
 assert.equal(format([], [{ filename: '报价.xlsx', chars: 10 }]), '读了《报价.xlsx》全文')
 const cut = page('a/甲.md', 0, 9000, 9000)

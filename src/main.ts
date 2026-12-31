@@ -19,7 +19,7 @@ import {
   type SceneForApi,
   type VaultReadAccess,
 } from './scene-files'
-import { formatReadReceipt, READ_RECEIPT_MAX_MORE, ReadLedger, type ReadReceipt } from './read-receipt'
+import { readReceiptParts, READ_RECEIPT_MAX_MORE, ReadLedger, type ReadReceipt } from './read-receipt'
 import { VAULT_WORK_NAMES, runVaultWorkTool, recordWorkRead } from './vault-work-tools'
 /**
  * AI霖子 Obsidian 插件 · 学员内容工作流
@@ -4205,6 +4205,25 @@ class ChatView extends ItemView {
     const index = this.messages.findIndex((message) => message.id === this.historyCutAfterId)
     // 断点找不到时宁可只带最后一条，也不把已经断开的旧内容带回去。
     return index >= 0 ? index + 1 : Math.max(0, this.messages.length - 1)
+  }
+
+  /** 回答下面那行小字：写明真的用了哪几篇，点标题能打开。 */
+  private renderReadReceipt(row: HTMLElement, receipt: ReadReceipt): void {
+    const line = row.createDiv({ cls: 'ai-linzi-read-receipt' })
+    for (const part of readReceiptParts(receipt)) {
+      const path = part.path
+      if (!path) {
+        line.appendText(part.text)
+        continue
+      }
+      const link = line.createEl('a', { text: part.text, href: '#', attr: { title: path } })
+      link.onclick = (event) => {
+        event.preventDefault()
+        const file = this.app.vault.getAbstractFileByPath(path)
+        if (file instanceof TFile) void this.app.workspace.getLeaf('tab').openFile(file)
+        else new Notice('这篇笔记已经移动或删除，打不开了')
+      }
+    }
   }
 
   /** 断开旧对话后还没有正常回答过：这一轮不带跨对话记忆，免得刚断开的内容绕回来。 */
@@ -11649,7 +11668,7 @@ class ChatView extends ItemView {
         const patch = parseNotePatch(cleanText)
         void MarkdownRenderer.render(this.app, patch?.displayText ?? cleanText, body, '', this)
         if (m.readReceipt && !m.readReceipt.hidden) {
-          row.createDiv({ text: formatReadReceipt(m.readReceipt), cls: 'ai-linzi-read-receipt' })
+          this.renderReadReceipt(row, m.readReceipt)
         }
         if (m.articleVideoReview) {
           this.renderArticleVideoReviewCard(row, m)

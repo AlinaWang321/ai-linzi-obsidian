@@ -17,6 +17,8 @@ export interface ReadReceipt {
   /** 报错之类的提示消息：没有用到文件内容，也不显示回执。 */
   hidden?: true
   items: ReadReceiptItem[]
+  /** 真的在库里搜过，但一份相关的都没有。 */
+  searchedNothing?: true
   /** 太多显示不下的，只留路径；点 × 时用来判断这份有没有用过。 */
   more?: string[]
 }
@@ -53,6 +55,7 @@ export class ReadLedger {
   private searches = new Map<string, string>()
   private inline = new Map<string, ReadReceiptItem>()
   private renames: ((path: string) => string)[] = []
+  private searched = false
 
   /** 重复喂同一批结果不会重复计数。 */
   absorb(results: VaultAgentToolResult[]): void {
@@ -68,6 +71,7 @@ export class ReadLedger {
       if (!isRecord(data)) continue
       if (result.name === 'read_note') this.addRead(data)
       if (result.name === 'vault_search' && Array.isArray(data.matches)) {
+        this.searched = true
         for (const match of data.matches) {
           if (isRecord(match) && typeof match.path === 'string') this.addSearch(match.path)
         }
@@ -200,6 +204,7 @@ export class ReadLedger {
     return {
       items: withDistinctTitles(items.slice(0, READ_RECEIPT_MAX_ITEMS), this.nearby),
       ...(more.length > 0 ? { more } : {}),
+      ...(this.searched && items.length === 0 ? { searchedNothing: true as const } : {}),
     }
   }
 
@@ -270,27 +275,43 @@ function withDistinctTitles(items: ReadReceiptItem[], nearby: string[]): ReadRec
     : item)
 }
 
-const titled = (item: ReadReceiptItem): string => `《${item.title}》`
-
-function listTitles(items: ReadReceiptItem[], max: number): string {
-  const shown = items.slice(0, max).map(titled).join('')
-  return items.length > max ? `${shown}等 ${items.length} 份` : shown
+/** 回执里的一小段；带 path 的是文件标题，点一下能打开。 */
+export interface ReadReceiptPart {
+  text: string
+  path?: string
 }
 
-/** 显示在回答下面的一行小字。 */
-export function formatReadReceipt(receipt: ReadReceipt): string {
-  const parts: string[] = []
+const titled = (item: ReadReceiptItem): ReadReceiptPart => ({
+  text: `《${item.title}》`,
+  ...(item.path ? { path: item.path } : {}),
+})
+
+function listTitles(items: ReadReceiptItem[], max: number): ReadReceiptPart[] {
+  const shown = items.slice(0, max).map(titled)
+  return items.length > max ? [...shown, { text: `等 ${items.length} 份` }] : shown
+}
+
+/** 显示在回答下面的一行小字，拆成一段段，标题能点开。 */
+export function readReceiptParts(receipt: ReadReceipt): ReadReceiptPart[] {
+  const groups: ReadReceiptPart[][] = []
   const full = receipt.items.filter((item) => (item.kind === 'read' || item.kind === 'inline') && item.full)
   const partial = receipt.items.filter((item) => item.kind === 'read' && !item.full)
   const empty = receipt.items.filter((item) => item.kind === 'empty')
   const search = receipt.items.filter((item) => item.kind === 'search')
-  if (full.length > 0) parts.push(`读了${listTitles(full, 4)}全文`)
+  if (full.length > 0) groups.push([{ text: '读了' }, ...listTitles(full, 4), { text: '全文' }])
   for (const item of partial.slice(0, 4)) {
     const count = (item.fromStart || item.chars || 0).toLocaleString('zh-CN')
-    parts.push(item.fromStart ? `只读了${titled(item)}前 ${count} 字` : `只读了${titled(item)}中间 ${count} 字`)
+    groups.push([{ text: '只读了' }, titled(item), { text: `${item.fromStart ? '前' : '中间'} ${count} 字` }])
   }
-  if (partial.length > 4) parts.push(`另有 ${partial.length - 4} 份只读了一部分`)
-  if (empty.length > 0) parts.push(`${listTitles(empty, 3)}里没读到文字`)
-  if (search.length > 0) parts.push(`只看了${listTitles(search, 3)}的片段，没读全文`)
-  return parts.length > 0 ? parts.join(' · ') : '这次直接回答，没有读文件'
+  if (partial.length > 4) groups.push([{ text: `另有 ${partial.length - 4} 份只读了一部分` }])
+  if (empty.length > 0) groups.push([...listTitles(empty, 3), { text: '里没读到文字' }])
+  if (search.length > 0) groups.push([{ text: '只看了' }, ...listTitles(search, 3), { text: '的片段，没读全文' }])
+  if (groups.length === 0) {
+    return [{ text: receipt.searchedNothing ? '在库里找过，没找到相关的笔记' : '这次直接回答，没有读文件' }]
+  }
+  return groups.flatMap((group, index) => (index > 0 ? [{ text: ' · ' }, ...group] : group))
+}
+
+export function formatReadReceipt(receipt: ReadReceipt): string {
+  return readReceiptParts(receipt).map((part) => part.text).join('')
 }
