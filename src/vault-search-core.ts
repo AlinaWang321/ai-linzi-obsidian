@@ -21,37 +21,10 @@ export interface VaultSearchOptions {
   nowMs?: number
   /** 只供 Agent 明确调用 vault_search 使用；允许“小B”这类短代号，自动预扫仍保持四字门槛。 */
   explicit?: boolean
-  /** 先找再写：正文提到了要找的那个词的也留着，不只留标题带这个词的；“十月”也能对上标题里的“2026-10”。 */
+  /** 先找再写：正文提到了要找的那个词的也留着，不只留标题带这个词的。 */
   broad?: boolean
-}
-
-const HAN_MONTHS = ['一', '二', '三', '四', '五', '六', '七', '八', '九', '十', '十一', '十二']
-const MONTH = '(?:1[0-2]|0?[1-9]|十[一二]?|[一二三四五六七八九])'
-const MONTH_ASK = new RegExp(`(?<![\\d一二三四五六七八九十])(${MONTH})(?:月?份?([-~–—到至和、])(${MONTH}))?月(?!亮|饼|子|球|薪)`, 'gu')
-
-/**
- * 用户说“十月、10-11月”时，标题写成 2026-10、20261005、十月 的都对得上。
- * 只认日期写法，“客户1010”不算；没提月份返回 undefined。
- */
-export function monthMatcher(query: string): ((path: string) => boolean) | undefined {
-  const text = query.normalize('NFKC')
-  const toNumber = (raw: string): number => HAN_MONTHS.indexOf(raw) + 1 || Number(raw)
-  const months = new Set<number>()
-  for (const [, from, joint, to] of text.matchAll(MONTH_ASK)) {
-    const first = toNumber(from)
-    months.add(first)
-    if (!to) continue
-    const last = toNumber(to)
-    months.add(last)
-    if (!/[和、]/u.test(joint)) for (let month = first; month < last; month++) months.add(month)
-  }
-  if (months.size === 0) return undefined
-  const year = /(?<!\d)20\d{2}(?!\d)/u.exec(text)?.[0] ?? '(?:19|20)\\d{2}'
-  const patterns = [...months].map((month) => {
-    const two = String(month).padStart(2, '0')
-    return new RegExp(`${year}(?:${two}(?:\\d{2})?(?!\\d)|\\s*[-._/年]\\s*0?${month}(?!\\d))|(?<![\\d年])0?${month}月|(?<![一二三四五六七八九十])${HAN_MONTHS[month - 1]}月`, 'u')
-  })
-  return (path) => patterns.some((pattern) => pattern.test(path.normalize('NFKC')))
+  /** 只因为放宽才进候选的文件：对不上完整词就不留。 */
+  wideOnly?: ReadonlySet<string>
 }
 
 /** 用空格、标点隔开的完整词，不含拆出来的两个字；“谈薪技巧”拆出的“技巧”不能代表这次要找谁。 */
@@ -443,13 +416,9 @@ export function searchVaultDocuments(
     return pathCount > 0 && pathCount <= Math.max(2, Math.ceil(eligible.length * 0.01))
   })
 
-  const broad: BroadSearch | undefined = options.broad
-    ? {
-        // 不看出现几次：一位客户有几十篇笔记时，名字就不算稀有词了，照样要对得上。
-        words: wholeQueryWords(query).filter((word) => !monthMatcher(word) &&
-          prepared.some((doc) => doc.title.includes(word) || doc.path.includes(word))),
-        inMonth: monthMatcher(query),
-      }
+  // 标题里出现过的完整词。不看出现几次：一位客户有几十篇笔记时，名字就不算稀有词了，照样要对得上。
+  const mustMention = options.broad
+    ? wholeQueryWords(query).filter((word) => prepared.some((doc) => doc.title.includes(word) || doc.path.includes(word)))
     : undefined
   const ranked = prepared
     .map((doc) =>
@@ -461,7 +430,8 @@ export function searchVaultDocuments(
         eligible.length,
         rarePathTerms,
         querySignals,
-        broad,
+        mustMention,
+        options.wideOnly?.has(doc.doc.path) === true,
       ),
     )
     .filter((item): item is ScoredDocument => Boolean(item && item.score >= 2.2))
@@ -478,7 +448,7 @@ export function searchVaultDocuments(
       item.doc.text,
       terms,
       Math.min(maxExcerptChars, remaining),
-      Boolean(broad),
+      options.broad === true,
     ).slice(0, remaining)
     if (!excerpt) continue
     results.push({
@@ -521,12 +491,6 @@ function prepareDocument(doc: VaultSearchDocument): PreparedDocument {
   }
 }
 
-/** 先找再写才有：标题里出现过的完整词，和用户说的月份。 */
-interface BroadSearch {
-  words: string[]
-  inMonth?: (path: string) => boolean
-}
-
 function scoreDocument(
   prepared: PreparedDocument,
   terms: string[],
@@ -535,14 +499,16 @@ function scoreDocument(
   totalDocs: number,
   rarePathTerms: string[],
   querySignals: QuerySignals,
-  broad?: BroadSearch,
+  mustMention?: string[],
+  wideOnly = false,
 ): ScoredDocument | null {
   const { doc, title, path, headings, body } = prepared
   let score = 0
   let matchedTerms = 0
-  // 标题里出现过的完整词都要提到才算：搜“林岚 谈薪”“林岚 十月”，别的客户的记录不算。
-  const mentionsAll = Boolean(broad?.words.every((word) => path.includes(word) || body.includes(word)))
-  const monthHit = mentionsAll && broad?.inMonth?.(doc.path) === true
+  // 放宽只放给“标题里出现过的完整词全都提到”的：搜“林岚 谈薪”，只提到谈薪的别的客户不算。
+  const mentionsAll = Boolean(mustMention?.length) &&
+    (mustMention ?? []).every((word) => path.includes(word) || body.includes(word))
+  if (wideOnly && !mentionsAll) return null
 
   if (queryPhrase.length >= 3) {
     if (title.includes(queryPhrase)) score += 36
@@ -571,9 +537,9 @@ function scoreDocument(
     ).length
     if (rarePathMatches > 0) score += 180
     // 只留标题带这个词的，会把正文写着“陪跑涨到 12800”的价格笔记整篇丢掉（2026-12-31 真机跑出来的）。
-    else if (!monthHit && !(mentionsAll && broad?.words.length)) score -= 40
+    // 不然正文写着“陪跑涨到 12800”的价格笔记会整篇丢掉（2026-12-31 真机跑出来的）。
+    else if (!mentionsAll) score -= 40
   }
-  if (monthHit) score += 60
   if (querySignals.todayOrLatest) {
     if (querySignals.localDateTokens.some((token) => path.includes(token))) {
       score += 520
@@ -662,9 +628,14 @@ function buildExcerpt(text: string, terms: string[], maxChars: number, hitFirst 
     }
   }
 
-  if (hitFirst && (blocks[bestIndex]?.length ?? 0) <= maxChars) {
-    // 片段短了，先保住写着关键词的那段，再看放不放得下前后两段。
-    let excerpt = blocks[bestIndex] ?? ''
+  if (hitFirst) {
+    // 片段短了，先保住写着关键词的那段，再看放不放得下前后两段；这段本身太长，就截关键词前后。
+    let excerpt = blocks[bestIndex] ?? cleaned
+    if (excerpt.length > maxChars) {
+      const room = maxChars - 2
+      const from = Math.max(0, Math.min(earliestMatch(excerpt, terms) - Math.floor(room * 0.3), excerpt.length - room))
+      return `${from > 0 ? '…' : ''}${excerpt.slice(from, from + room)}${from + room < excerpt.length ? '…' : ''}`
+    }
     const before = blocks[bestIndex - 1]
     const after = blocks[bestIndex + 1]
     if (before && before.length + 2 + excerpt.length <= maxChars) excerpt = `${before}\n\n${excerpt}`

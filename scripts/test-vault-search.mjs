@@ -326,22 +326,20 @@ assert.doesNotMatch(styles, /ai-linzi-vault-source-link/)
     note('客户/何姐_咨询记录.md', '何姐想学习谈薪技巧。'),
   ]
   const crowdedNames = (query, broad) => core.searchVaultDocuments(query, crowded, { explicit: true, maxSources: 10, broad }).map((r) => r.filename)
-  for (const query of ['林岚 十月', '林岚 谈薪技巧', '林岚 谈薪', '林岚 写作技巧', '林岚 咨询', '何姐 谈薪']) {
+  for (const query of ['林岚 十月', '十月 文章 咨询', '十月', '10-11月', '林岚 谈薪技巧', '林岚 谈薪', '林岚 写作技巧', '林岚 咨询', '何姐 谈薪']) {
     assert.deepEqual(crowdedNames(query, true), crowdedNames(query, false), `${query}：带人名的，放宽前后一样`)
   }
-  assert.ok(names('十月 文章 咨询', { broad: true }).includes('2026-10 复盘.md'))
-  assert.equal(names('十月 收入', { broad: true })[0], '2026-10 复盘.md')
-  const dated = [...crowded, note('客户/2026-10-05 周启明咨询.md', '周启明聊了转行。'), note('客户/2026-10-06 林岚咨询.md', '林岚聊了谈薪。')]
-  assert.equal(core.searchVaultDocuments('林岚 十月', dated, { explicit: true, broad: true }).some((r) => r.filename.includes('周启明')), false, '日期对上也不能带出别的客户')
-  const inMonth = (query, path) => core.monthMatcher(query)?.(path)
-  for (const [query, path, want] of [
-    ['十月哪篇文章', '复盘/2026-10 复盘.md', true], ['十月份的复盘', '客户1010.md', false], ['10-11月', '2026-10 复盘.md', true], ['10-11月', '20261105 周会.md', true],
-    ['10到12月', '2026.11.03.md', true], ['三月底', '2026-03-28.md', true], ['三月底', '2026-13.md', false], ['一月', '2026-11.md', false], ['九月', '九月总结.md', true],
-    ['2026年10月', '2025-10 复盘.md', false], ['2026年10月', '2026-10 复盘.md', true], ['一月', '十一月总结.md', false], ['1月', '11月.md', false],
-  ]) assert.equal(inMonth(query, path), want, `${query} / ${path}`)
-  for (const none of ['二十月', '三个月陪跑', '这个月', '三月亮', '月薪', '一月薪水']) assert.equal(core.monthMatcher(none), undefined, none)
   const long = { path: '产品/长文.md', filename: '长文.md', text: `${'前'.repeat(1100)}\n\n${'字'.repeat(190)}陪跑费用` }
   const short = { explicit: true, maxExcerptChars: 1200, maxTotalChars: 8000 }
+  const huge = { ...long, text: `${'前'.repeat(1100)}\n\n${'字'.repeat(1300)}陪跑费用` }
+  const cut = core.searchVaultDocuments('陪跑费用', [huge], { ...short, broad: true })[0].excerpt
+  assert.ok(cut.includes('陪跑费用') && cut.length <= 1200, '一段就超长时，截关键词前后')
+  // 名字出现很多次、不算稀有词时，只因为放宽才进候选的别的客户也不能留。
+  const many = [1, 2, 3].map((n) => note(`客户/甲方_${n}.md`, '甲方聊了聊。')).concat(note('客户/乙方咨询记录.md', '乙方考虑续约。'), note('产品/续费说明.md', '甲方续约按老价格。'))
+  const wideOnly = new Set(['客户/乙方咨询记录.md', '产品/续费说明.md'])
+  const kept = core.searchVaultDocuments('甲方 续约', many, { explicit: true, broad: true, wideOnly }).map((r) => r.filename)
+  assert.equal(kept.includes('乙方咨询记录.md'), false, '别的客户不能跟着出来')
+  assert.equal(kept.includes('续费说明.md'), true)
   assert.match(core.searchVaultDocuments('陪跑费用', [long], { ...short, broad: true })[0].excerpt, /陪跑费用/, '片段短了也要带着写了关键词的那段')
 }
 assert.match(localSearch, /isConsultationCountQuestion\(query/, '数场次照用户原话算，不用补过月份的')
@@ -354,9 +352,6 @@ assert.match(localSearch, /isConsultationCountQuestion\(query/, '数场次照用
   assert.ok(index.vaultIndexContentScore(record('陪跑涨到 12800'), '陪跑 涨价', true) > 0)
   assert.equal(index.vaultIndexContentScore(record('今天买菜做饭'), '陪跑 涨价', true), 0)
   assert.equal(index.vaultIndexContentScore(record('今天买菜做饭'), 'chatgpt 用法说明', true), 0)
-  for (const [body, words] of [['十月复盘', '十月'], ['十月发生过', '十月'], ['三月底', '三月底']]) {
-    assert.equal(index.vaultIndexContentScore(record(body), words, true), index.vaultIndexContentScore(record(body), words), '提月份不能让原来搜得到的消失')
-  }
 }
 
 console.log('vault search tests passed')

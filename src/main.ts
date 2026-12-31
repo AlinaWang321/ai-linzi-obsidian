@@ -303,7 +303,6 @@ import {
   answerHasNumber,
   endsWithFileErrand,
   isPromisedListOnly,
-  asksForDraft,
   deliversProtocol,
   deniesNotes,
   withoutHonestDenial,
@@ -9432,9 +9431,9 @@ class ChatView extends ItemView {
         streamed = await this.sendStreaming(
           input.noteContext, input.authorizedContent, undefined, undefined, [], false, false,
           request, undefined, contextModeNow(), input.signal,
-          // 只搜过、还没读正文就写的稿子也会被退回，同样先不显示。
+          // 只搜过、还没读正文就写的长回答也会被退回，同样先不显示。
           searchFirst() && !snippetNudged && !mutationAsk && !deniesNotes(input.question) &&
-            ledger.usedSearch() && !ledger.deliveredAnything() && asksForDraft(input.question),
+            ledger.usedSearch() && !ledger.deliveredAnything(),
         )
       } catch (error) {
         if (isAbortError(error) || input.signal?.aborted) throw error

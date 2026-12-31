@@ -5,7 +5,6 @@ import {
   isConsultationSummaryPath,
   isPathInsideFolder,
   isVaultSearchPathExcluded,
-  monthMatcher,
   searchVaultDocuments,
   shouldSearchVault,
   type VaultSearchDocument,
@@ -433,8 +432,10 @@ export class LocalVaultSearch {
     // 先用路径/文件名与持久化 Bloom 索引缩小候选；只有候选原文会被读取。
     // 这一步对模糊文件名、日期和文件夹范围立即可用，不必等待全文索引完成。
     const ranked = new Map<string, number>()
+    const wideOnly = new Set<string>()
     const mergeCandidates = (candidates: ReturnType<typeof rankVaultMetadataCandidates>) => {
       for (const candidate of candidates) {
+        if (candidate.reason === 'content-word' && !ranked.has(candidate.path)) wideOnly.add(candidate.path)
         ranked.set(candidate.path, Math.max(ranked.get(candidate.path) ?? 0, candidate.score))
       }
     }
@@ -443,14 +444,9 @@ export class LocalVaultSearch {
       rankVaultContentIndexCandidates(query, metadata, this.indexRecords, options, 64),
     )
 
-    const inMonth = options.broad ? monthMatcher(query) : undefined
-    if (inMonth) {
-      for (const file of files) if (inMonth(file.path)) ranked.set(file.path, (ranked.get(file.path) ?? 0) + 20)
-    }
-
     // 新 Vault 第一次搜索时，不因后台索引尚未走完就直接说“没有”。前台最多补建
     // 一小批文字文件；剩余文件继续后台增量建立，工具结果会如实带出 pending 数。
-    if (ranked.size === 0) {
+    if (ranked.size === wideOnly.size) {
       const foreground = files
         .filter((file) => !isVaultIndexRecordFresh(this.indexRecords.get(file.path), metadataFromFile(file)))
         .sort((left, right) => {
@@ -498,7 +494,7 @@ export class LocalVaultSearch {
       return { ...responseFromLocalFact(fact, options.maxSources), indexStatus: status() }
     }
     return {
-      results: searchVaultDocuments(query, availableDocuments, { ...options, explicit }),
+      results: searchVaultDocuments(query, availableDocuments, { ...options, explicit, wideOnly }),
       indexStatus: status(),
     }
   }

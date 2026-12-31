@@ -40,7 +40,8 @@ export interface VaultIndexStatus {
 export interface RankedVaultIndexCandidate {
   path: string
   score: number
-  reason: 'metadata' | 'content-index'
+  /** content-word：只因为放宽搜索、对上一个完整词才进来的。 */
+  reason: 'metadata' | 'content-index' | 'content-word'
 }
 
 function normalizeText(value: string): string {
@@ -139,6 +140,8 @@ export function buildVaultIndexBloom(text: string): ArrayBuffer {
   return bytes.buffer
 }
 
+const WORD_ONLY_SCORE = 5
+
 export function vaultIndexContentScore(record: VaultIndexRecord, query: string, broad = false): number {
   if (record.state !== 'ready' || record.bloom.byteLength !== VAULT_INDEX_BLOOM_BYTES) return 0
   const bytes = new Uint8Array(record.bloom)
@@ -154,7 +157,7 @@ export function vaultIndexContentScore(record: VaultIndexRecord, query: string, 
       const parts = collectIndexTerms(word, 32).filter((term) => !pairsOnly || term !== word)
       return !GENERIC_INDEX_TERMS.has(word) && parts.length > 0 && parts.every((term) => bloomHasTerm(bytes, term))
     })
-    return hasWord ? 5 : 0
+    return hasWord ? WORD_ONLY_SCORE : 0
   }
   return matches * 10 + (matches / terms.length) * 20
 }
@@ -247,7 +250,7 @@ export function rankVaultContentIndexCandidates(
     const record = records.get(file.path)
     if (!isVaultIndexRecordFresh(record, file) || !record) continue
     const score = vaultIndexContentScore(record, query, options.broad === true)
-    if (score > 0) ranked.push({ path: file.path, score, reason: 'content-index' })
+    if (score > 0) ranked.push({ path: file.path, score, reason: score === WORD_ONLY_SCORE ? 'content-word' : 'content-index' })
   }
   return ranked
     .sort((left, right) => right.score - left.score || left.path.localeCompare(right.path, 'zh-CN'))
