@@ -1072,7 +1072,7 @@ assert.match(mainSource, /scopedLocalSkillInputContext\(text, localSkill\.name\)
 assert.match(mainSource, /localSkillHasPrimaryInput \|\| skillUpdaterTurn\s*\? undefined\s*:\s*await this\.authorizedContentContext/)
 assert.match(
   mainSource,
-  /nativeAvailable &&\s*round === 0[\s\S]{0,180}isVaultNativeTurnRequest\(lastText\)/,
+  /nativeAvailable &&\s*\(round === 0 \|\| editsNamedNote\)[\s\S]{0,180}isVaultNativeTurnRequest\(lastText\)/,
 )
 assert.match(
   mainSource,
