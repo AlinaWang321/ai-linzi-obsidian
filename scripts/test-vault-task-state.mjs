@@ -763,6 +763,13 @@ console.log('第13组 空承诺整段扫描（0.7.66）')
     '你先找一下上次的合同。', '机会成本，就是你选择做一件事时，放弃的那个最好选项。', '我先说结论：涨价可以，但先涨新客户。',
     '面试时可以说：我先找到问题，再动手解决。', `我先找一下。${'这是正文。'.repeat(80)}`,
   ]) assert.equal(core.announcesLookup(real), false, real)
+  for (const no of [
+    '小周，我知道你在为何姐准备三个月陪跑方案，但**我这里没有你答应她的具体时间记录**，不能瞎猜。', '小周，我只知道你后来停了免费咨询，**具体原因你还没跟我说过**，我不想替你编一个。',
+    '小周，我知道你后来把免费咨询停了，但具体是因为什么，当时没留下明确原因。', '我目前没有这位客户的资料。',
+  ]) assert.equal(core.deniesRecord('我后来为什么停了', no), true, no)
+  assert.equal(core.deniesRecord('不要看我的笔记，直接说说我为什么停了', '我这里没有这段记录。'), false)
+  for (const real of ['这个岗位要求挺高，但我觉得自己还可以。', '自由职业定价先看你的时间成本。', '杭州更适合，西湖边没有太多车。', '面试官没有告诉你结果时，可以三天后问一次。', '定价没有标准答案，但不能低于成本。'])
+    assert.equal(core.deniesRecord('随便聊聊', real), false, real)
   for (const q of ['写一篇公众号，主题是空窗期怎么跟面试官讲', '帮我准备林岚谈薪那次咨询', '给何姐写一份陪跑方案', '以我平时写东西的风格，写一段讲简历的话', '帮我把这三个月做个复盘']) assert.equal(core.asksForDraft(q), true, q)
   for (const q of ['我之前为什么决定不做训练营来着', '我什么时候答应何姐给方案的', '我有没有写过关于宠物殡葬的东西', '十月哪篇文章带来的咨询最多', '我是怎么讲空窗期的']) assert.equal(core.asksForDraft(q), false, q)
   assert.equal(core.draftedFromSnippets('写一篇公众号，主题是空窗期', '先把空窗期和你的方法对齐，再给你一版能直接改的初稿。'), true)

@@ -304,6 +304,7 @@ import {
   endsWithFileErrand,
   isPromisedListOnly,
   announcesLookup,
+  deniesRecord,
   draftedFromSnippets,
   withoutLeakedThought,
   asksUserForContent,
@@ -9977,6 +9978,9 @@ class ChatView extends ItemView {
           const flagged =
             vaultAutoAnswerRetryReason(lastText, toolResults.length > 0) ??
             vaultAnswerRetryReason(input.question, lastText) ??
+            // 一次都没去库里找，就说“我这里没有记录”。
+            (input.scene && !batchMode && toolResults.length === 0 && !sceneReminded && round < maxRounds - 1 &&
+              this.plugin.searchFirstCached() && deniesRecord(input.question, lastText) ? 'missing_tool_use' as const : undefined) ??
             (errandReminders < errandLimit && round < maxRounds - 1 ? 'deferred_answer' as const : undefined)
           if (errandLimit > 0) errandReminders += 1
           // AI 老实说“没看到这部分内容”的，催过两次还是这样就照原话给用户看，不再重试到报错。

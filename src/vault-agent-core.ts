@@ -2025,6 +2025,15 @@ export function announcesLookup(answer: string): boolean {
     /(?:^|[,。;!?—\-…])(?:那|好的?)?我(?:现在|这就|来|会|得|要)?(?:先|去)(?:去|来|在|从|帮你|把|到)?[^,。;!?你]{0,14}?(?:找找|找一下|找出|找到|搜|查一下|查查|查找|翻一下|翻翻|读一下|检索|核对)/u.test(text)
 }
 
+/** “我这里没有这段记录”“你没跟我说过”“不能瞎猜”。调用方确认过一次都没找，就得先去库里找。 */
+export function deniesRecord(question: string, answer: string): boolean {
+  if (/(?:不要|别|不用|不必|无需|先别)[^,，。]{0,6}(?:看|读|翻|查|用|找|搜)/u.test(question.normalize('NFKC'))) return false
+  const text = answer.normalize('NFKC').replace(/[\s*]+/g, '').slice(0, 200)
+  return /我(?:这里|这边|手上|目前|暂时|现在|还|只知道)?[^。!?你]{0,8}(?:没有|没|不知道|不清楚|查不到|看不到)[^。!?]{0,24}(?:记录|说过|提过|告诉|资料|原因)/u.test(text) ||
+    /(?:你|当时|之前)[^。!?]{0,12}没(?:有)?[^。!?]{0,6}(?:跟我说|和我说|告诉我|说过|提过|留下)/u.test(text) ||
+    /不(?:能|想|会|该)(?:替你|帮你)?(?:瞎|乱|凭空)?(?:猜|编)/u.test(text)
+}
+
 /** 他要的是一份写出来的东西，不是问一件旧事。 */
 export function asksForDraft(question: string): boolean {
   const text = question.normalize('NFKC').replace(/\s+/g, '')
