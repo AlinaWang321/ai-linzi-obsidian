@@ -950,10 +950,25 @@ assert.equal(core.isBlankAnswer('```json\n{"?":"No"}\n```', '第一步做什么'
 assert.equal(core.isBlankAnswer('{"价格":"3980"}', '用 JSON 给我价格'), false)
 assert.equal(core.isBlankAnswer('{"operations":[{"type":"move"}]}', '整理一下'), false)
 for (const text of ['好', '👍', '✓', '√', '3', 'OK', '**三成**']) assert.equal(core.isBlankAnswer(text), false, text)
+// 连着空：马上再问一次，还空就等一下再问，第三次才请用户重问
+assert.deepEqual([1, 2, 3, 4].map((n) => core.afterEmptyAnswer(n)), [{ retry: true, waitMs: 0 }, { retry: true, waitMs: 3000 }, { retry: false, waitMs: 0 }, { retry: false, waitMs: 0 }])
 // 真 AI 出过的：标记的括号写成 Obsidian 双链的样子，整段指令被当成回答显示出来。
 const bracketed = core.normalizeVaultMarkers('[[VAULT_TOOL_CALLS]]\n{"calls":[{"id":"a","name":"read_note","arguments":{"path":"@2"}}]}\n[[VAULT_TOOL_CALLS_END]]')
 assert.equal(core.extractVaultToolCalls(bracketed).calls[0]?.arguments.path, '@2')
 assert.equal(core.extractVaultToolCalls(bracketed).cleanText, '')
+// 不挑括号：外面写成什么样、有没有代码框、结束标记贴不贴着 JSON，都认；只是聊到这个词不动
+for (const [a, b] of [['⟪', '⟫'], ['《', '》'], ['<<', '>>'], ['＜＜＜', '＞＞＞'], ['【', '】'], ['**', '**'], ['', ''], ['<<<', '>>>']]) for (const body of ['\n{"calls":[{"id":"a","name":"vault_search","arguments":{"query":"何姐"}}]}\n', '{"calls":[{"id":"a","name":"vault_search","arguments":{"query":"何姐"}}]}', '\n```json\n{"calls":[{"id":"a","name":"vault_search","arguments":{"query":"何姐"}}]}\n```\n']) {
+  const got = core.extractVaultToolCalls(core.normalizeVaultMarkers(`我先找一下。\n${a}VAULT_TOOL_CALLS${b}${body}${a}VAULT_TOOL_CALLS_END${b}`))
+  assert.deepEqual([got.calls[0]?.arguments.query, got.invalid, got.cleanText], ['何姐', false, '我先找一下。'], a + body)
+}
+for (const text of ['插件里的 VAULT_TOOL_CALLS 是内部标记。', '（VAULT_TOOL_CALLS）和“VAULT_ORGANIZE_PLAN”是什么意思？', '[[VAULT_TOOL_CALLS 说明]]', '写成 VAULT_TOOL_CALLS {} 就行', '示例 VAULT_TOOL_CALLS: {"x":1}', '《AI_LINZI_IMAGE_REQUEST》\n{"prompt":"海边"}']) assert.equal(core.normalizeVaultMarkers(text), text)
+{ // 两段紧贴着，谁也不能吃掉谁的括号；标准写法一个字都不变
+  const one = (q) => `<<<VAULT_TOOL_CALLS>>>{"calls":[{"id":"${q}","name":"vault_search","arguments":{"query":"${q}"}}]}<<<VAULT_TOOL_CALLS_END>>>`
+  const plan = '<<<VAULT_ORGANIZE_PLAN>>>{"summary":"a"}<<<VAULT_ORGANIZE_PLAN_END>>>'
+  for (const text of [one('甲') + one('乙'), one('甲') + plan, plan + one('甲'), plan + plan]) assert.equal(core.normalizeVaultMarkers(text), text)
+  assert.deepEqual(core.extractVaultToolCalls(core.normalizeVaultMarkers((one('甲') + one('乙')).replaceAll('<<<', '⟪').replaceAll('>>>', '⟫'))).calls.map((x) => x.arguments.query), ['甲', '乙'])
+}
+{ const at = Date.now(); for (const unit of [' ', '\n', '*', '}', '} \t', '[ ']) core.normalizeVaultMarkers(unit.repeat(100_000)); assert.ok(Date.now() - at < 2_000, '很长的空白或符号不能卡住') }
 assert.equal(core.normalizeVaultMarkers('参考 [[陈老师咨询]] 和 [[VAULT 使用说明]]'), '参考 [[陈老师咨询]] 和 [[VAULT 使用说明]]')
 
 console.log('vault agent protocol tests passed')

@@ -1038,9 +1038,15 @@ const TOOL_BLOCK_RE =
 const PLAN_BLOCK_RE =
   /<<<VAULT_ORGANIZE_PLAN>>>\s*([\s\S]*?)\s*<<<VAULT_ORGANIZE_PLAN_END>>>/g
 
-/** 模型偶尔把标记写成 Obsidian 双链那样的 [[VAULT_TOOL_CALLS]]，先改回约定的写法再解析，免得当成回答显示出来。 */
+/**
+ * 模型偶尔把标记外面的括号写成别的样子（真出过 [[VAULT_TOOL_CALLS]] 和 ⟪VAULT_TOOL_CALLS⟫），
+ * 先改回约定的写法再解析，免得当成回答显示出来。查找读取的申请不挑括号：后面紧跟 {"calls" 才算，只是聊到这个词不算。
+ */
 export function normalizeVaultMarkers(text: string): string {
-  return text.replace(/\[\[(VAULT_(?:TOOL_CALLS|ORGANIZE_PLAN)(?:_END)?)\]\]/gu, '<<<$1>>>')
+  return text
+    .replace(/\[\[(VAULT_(?:TOOL_CALLS|ORGANIZE_PLAN)(?:_END)?)\]\]/gu, '<<<$1>>>')
+    .replace(/[^\p{L}\p{N}\s>\]})》⟫】＞]{0,4}[ \t]{0,2}VAULT_TOOL_CALLS[ \t]{0,2}[^\p{L}\p{N}\s_{`]{0,4}(?=\s{0,8}(?:```(?:json)?\s{0,8})?\{\s{0,8}"calls")/gu, '<<<VAULT_TOOL_CALLS>>>')
+    .replace(/([}\]`]\s{0,8})[^\p{L}\p{N}\s}\]`]{0,4}[ \t]{0,2}VAULT_TOOL_CALLS_END[ \t]{0,2}[^\p{L}\p{N}\s_<[({⟪《【＜]{0,4}/gu, '$1<<<VAULT_TOOL_CALLS_END>>>')
 }
 
 function stripStrayVaultPlanMarkers(text: string): string {
@@ -1489,6 +1495,11 @@ export function completeBareSceneRead(text: string): string {
   return wrap(reads.map((args, index) => ({ id: `bare-${index + 1}`, name: 'read_note', arguments: args })))
 }
 
+/** 连续第几次拿到空回答该怎么办：第一次马上再问，第二次等一下再问，第三次请用户重问。 */
+export function afterEmptyAnswer(streak: number): { retry: boolean; waitMs: number } {
+  return streak >= 3 ? { retry: false, waitMs: 0 } : { retry: true, waitMs: streak === 2 ? 3_000 : 0 }
+}
+
 /**
  * 什么都没说，按空回答处理：只有标点（真 AI 回过“[[?]]”），或者用户没要 JSON、整段却只是一小截 {"?":"No"}。
  * 表情和 ✓ ✗ 算有内容。
@@ -1505,7 +1516,8 @@ export function extractVaultToolCalls(text: string): VaultToolCallExtraction {
   let sawBlock = false
   const cleanText = text.replace(TOOL_BLOCK_RE, (_match, rawJson: string) => {
     sawBlock = true
-    const parsed = safeJsonObject(rawJson)
+    // 里面又套了一层代码框的，去掉框再读。
+    const parsed = safeJsonObject(rawJson) ?? safeJsonObject(withoutCodeFence(rawJson))
     const rawCalls = parsed && Array.isArray(parsed.calls) ? parsed.calls : null
     if (!rawCalls) {
       invalid = true

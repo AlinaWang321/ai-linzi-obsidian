@@ -314,6 +314,7 @@ import {
   asksUserForContent,
   admitsMissingContent,
   isOnlyFileErrand,
+  afterEmptyAnswer,
   isBlankAnswer,
   normalizeVaultMarkers,
   isExplicitCountQuestion,
@@ -8085,6 +8086,7 @@ class ChatView extends ItemView {
     const seenVaultReadCallSignatures = new Set<string>()
     let lastText = ''
     let pendingRetryReason: VaultAnswerRetryReason | undefined
+    let emptyStreak = 0
     // 本机结果预算（2026-08-18 开放到 36 万字符）：满了不再报错断头，
     // 改为提示模型基于已读内容收尾，并关闭后续工具轮。
     let toolBudgetExhausted = false
@@ -9620,9 +9622,14 @@ class ChatView extends ItemView {
         if (isBlankAnswer(lastText, input.question)) lastText = ''
       }
       if (!lastText.trim()) {
-        // 空回答只自动再问一次；还是空的就请用户重问，不一轮轮白跑。
-        if (input.scene && pendingRetryReason === 'empty_response') {
-          throw new Error('AI 这次没有回答出来，请再问一次')
+        // 空回答最多自动再问两次：模型偶尔会连着空十几秒，第二次先等一下；还是空的就请用户重问，不一轮轮白跑。
+        if (input.scene) {
+          const next = afterEmptyAnswer(++emptyStreak)
+          if (!next.retry || round >= maxRounds - 1) throw new Error('AI 这次没有回答出来，请再问一次')
+          for (let waited = 0; waited < next.waitMs; waited += 250) {
+            await new Promise((resolve) => window.setTimeout(resolve, 250))
+            throwIfAborted(input.signal)
+          }
         }
         if (round >= maxRounds - 1) {
           throw new Error('Vault 工具循环连续没有返回可见内容，请重试')
@@ -9630,6 +9637,7 @@ class ChatView extends ItemView {
         pendingRetryReason = 'empty_response'
         continue
       }
+      emptyStreak = 0
 
       // v0.7.35+：首轮不挂云端写工具（换回 Luna 完整推理）。Luna 判断本轮是
       // 任务/CRM 云端写入时单独输出标记，插件补一轮挂上工具执行——判断轮全
@@ -10581,7 +10589,7 @@ class ChatView extends ItemView {
         const patchAt = full.indexOf('<AI_LINZI_NOTE_PATCH>')
         const imageRequestAt = full.indexOf('<<<AI_LINZI_IMAGE_REQUEST>>>')
         const vaultProtocolAt = !vaultAgent ? -1
-          : this.plugin.aiReadsFilesCached() ? full.search(/<<<|\[\[VAULT_|(?:```(?:json)?\s*)?\{\s*"calls"|(?:```(?:json)?\s*)?\{\s*"path"\s*:\s*"@/)
+          : this.plugin.aiReadsFilesCached() ? full.search(/<<<|\[\[VAULT_|[^\p{L}\p{N}\s]{0,4}[ \t]{0,2}VAULT_TOOL_CALLS[ \t]{0,2}[^\p{L}\p{N}\s_{`]{0,4}\s{0,8}(?:```(?:json)?\s{0,8})?\{\s{0,8}"calls"|(?:```(?:json)?\s*)?\{\s*"calls"|(?:```(?:json)?\s*)?\{\s*"path"\s*:\s*"@/u)
           : full.indexOf('<<<')
         const vaultStatus = full.includes('<<<VAULT_ORGANIZE_PLAN>>>')
           ? '正在准备安全确认方案…'
