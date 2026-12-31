@@ -503,7 +503,7 @@ interface AiLinziSettings {
   /** 技能产出落盘的文件夹(相对 vault 根) */
   outputFolder: string
   /** 「写东西前会先翻你的笔记」这句说明，哪个账号已经看过。 */
-  searchFirstNoticeSeen?: string
+  searchFirstNoticeSeen?: string[]
   /** 公众号一键配图使用的专属人偶参考图，只保存用户 Vault 内的路径 */
   illustrationCharacterReferencePath: string
   /** 选题雷达默认受众(跑一次后自动记住;历史key沿用defaultNiche兼容旧设置) */
@@ -5075,7 +5075,7 @@ class ChatView extends ItemView {
     if (!el) return
     const account = this.plugin.accountNoCached()
     const show = this.mode !== 'interview' && !this.longDocumentPath && this.plugin.searchFirstCached() &&
-      this.plugin.settings.searchFirstNoticeSeen !== account
+      !this.plugin.settings.searchFirstNoticeSeen?.includes(account)
     el.toggle(show)
     if (!show || el.childElementCount > 0) return
     el.createSpan({
@@ -5084,7 +5084,7 @@ class ChatView extends ItemView {
     const seen = el.createEl('button', { text: '知道了', attr: { type: 'button' } })
     seen.onclick = () => {
       // 同一个库换账号登录，新账号也要看到一次。
-      this.plugin.settings.searchFirstNoticeSeen = this.plugin.accountNoCached()
+      this.plugin.settings.searchFirstNoticeSeen = [...(this.plugin.settings.searchFirstNoticeSeen ?? []), this.plugin.accountNoCached()].slice(-20)
       void this.plugin.saveSettings()
       el.hide()
     }
@@ -9564,6 +9564,8 @@ class ChatView extends ItemView {
           undefined,
           contextModeNow(),
           input.signal,
+          // 还没找笔记就写的初稿会被退回重来，先不显示，免得写了一半又消失。
+          searchFirst() && !mutationAsk && worthSecondLook(input.question, ''),
         ).catch((error: unknown) => {
           // AI 偶尔回一个空回答：下面会自动再问一次，不把“empty stream”丢给用户。
           if (input.scene && error instanceof Error && error.message === 'empty stream') return { kind: 'text' as const, text: '' }
@@ -9619,11 +9621,12 @@ class ChatView extends ItemView {
       // 旧门禁把标记当普通文字→强制要 Vault 方案→模型在本地瞎搜「CRM」直到撞
       // 轮次上限。标记本身就是模型对「本轮目的=云端写入」的判断，与意图来源无关。
       if (
-        searchFirst() && isCloudToolsTurnRequest(lastText) && !deniesNotes(input.question) && round < maxRounds - 1 &&
+        searchFirst() && isCloudToolsTurnRequest(lastText) &&
         namedNoteToEdit(input.question, this.app.vault.getMarkdownFiles().map((file) => file.basename))
       ) {
         // 他说的就是库里那篇笔记，不是云端任务或客户管理。文件引擎用不了时，退回常规通道去读那篇，也不写云端。
         if (!nativeAvailable || nativeChannelFailed) {
+          if (round >= maxRounds - 1) throw new Error('这次没改成那篇笔记，什么都没有写入。请再说一次，或者先打开那篇笔记再说')
           pendingRetryReason = 'missing_tool_use'
           continue
         }
@@ -9992,7 +9995,9 @@ class ChatView extends ItemView {
               (foundBefore && toolResults.length === 0 && asksUserForContent(lastText)) ? 1 : 0
           // 写东西、问自己的事，却一次都没去库里找：让 AI 再判断一次，只问一次。
           const secondLook = searchFirst() && !lookupNudged && !mutationAsk && !plan.plan && !taskContinuation &&
-            toolResults.length === 0 && !ledger.deliveredAnything() && round < maxRounds - 1 &&
+            toolResults.length === 0 && !ledger.deliveredAnything() && round < maxRounds - 2 &&
+            // 已经给出生图、整理方案这类完整协议的，是在办事，不退回。
+            !/<<<(?!\s*推荐技能)/u.test(lastText) &&
             worthSecondLook(input.question, lastText)
           if (secondLook) {
             lookupNudged = true
@@ -10000,10 +10005,11 @@ class ChatView extends ItemView {
             continue
           }
           const flagged =
-            vaultAutoAnswerRetryReason(lastText, toolResults.length > 0) ??
+            // 他说了不看笔记，AI 如实回一句“没有读取你的笔记”，不算说错。
+            (input.scene && !mutationAsk && deniesNotes(input.question) ? undefined : vaultAutoAnswerRetryReason(lastText, toolResults.length > 0)) ??
             vaultAnswerRetryReason(input.question, lastText) ??
             (errandReminders < errandLimit && round < maxRounds - 1 ? 'deferred_answer' as const : undefined)
-          if (errandLimit > 0) errandReminders += 1
+          if (errandLimit > 0 && flagged === 'deferred_answer') errandReminders += 1
           // AI 老实说“没看到这部分内容”的，催过两次还是这样就照原话给用户看，不再重试到报错。
           // “我先统计一下”这类只许诺不做的、以及改文件的任务都不放松。
           const deferredEnough = Boolean(input.scene) && !mutationAsk && !batchMode && !taskContinuation &&
@@ -10063,7 +10069,7 @@ class ChatView extends ItemView {
             namesCurrentNote(input.question) && !refusesCurrentNote(input.question) &&
             resolveCurrentNoteReference(input.question, false) !== 'none'
           // 搜到了、一份都没读全就动笔的，提醒一次先读；只问一件旧事、片段里就有答案的不催。
-          if (searchFirst() && !snippetNudged && !toolBudgetExhausted && round < maxRounds - 1 && !deniesNotes(input.question) &&
+          if (searchFirst() && !snippetNudged && !toolBudgetExhausted && round < maxRounds - 2 && !deniesNotes(input.question) &&
             ledger.usedSearch() && !ledger.deliveredAnything() && draftedFromSnippets(input.question, lastText)) {
             snippetNudged = true
             pendingRetryReason = 'snippets_only'
@@ -10489,6 +10495,8 @@ class ChatView extends ItemView {
     skillCreator?: SkillCreatorRequest,
     contextMode?: PluginContextMode,
     signal?: AbortSignal,
+    /** 这一步的文字多半会被退回重来，先不显示。 */
+    hideDraft?: boolean,
   ): Promise<{ kind: 'ok'; text: string } | { kind: 'bizError'; message: string }> {
     const { serverUrl } = this.plugin.settings
     const token = this.plugin.getApiToken()
@@ -10565,7 +10573,9 @@ class ChatView extends ItemView {
               ? `${full.slice(0, imageRequestAt).trim()}\n\n正在准备 AI 生图任务…`
               : vaultProtocolAt >= 0
                 ? `${full.slice(0, vaultProtocolAt).trim()}\n\n${vaultStatus}`
-                : vaultAgent
+                : hideDraft
+                  ? '正在准备…'
+                  : vaultAgent
                   ? full.slice(0, Math.max(0, full.length - 2))
                   : full,
         )

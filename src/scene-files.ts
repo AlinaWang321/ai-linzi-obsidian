@@ -485,10 +485,15 @@ const titleKey = (text: string): string =>
  */
 export function namedNoteToEdit(question: string, titles: string[]): string | undefined {
   const text = question.normalize('NFKC').replace(/\s+/g, '')
-  if (text.length > 400 || /任务|待办|提醒我|客户管理|客户库|客户系统|管理系统|crm|工作台/iu.test(text)) return undefined
-  const named = /(?:^|[,，。;；!！?？:：])(?:请|麻烦|帮我|你|再|顺便)*(?:在|往|给|把|将)?([^,，。;；!！?？:：]{2,24}?)(?:这篇|那篇|这份|那份)?(?:笔记|文档)?(?:里面|里边|里|中|后面|末尾|最后).{0,40}?(?:加|补|添|写上|写进|改成|改为|改一下|删掉|去掉|换成)/u.exec(text)?.[1]
-  const key = named ? titleKey(named) : ''
+  if (text.length > 400) return undefined
+  const match = /(?:^|[,，。;；!！?？:：])(?:请|麻烦|帮我|你|再|顺便)*(?:在|往|给|把|将)?([^,，。;；!！?？:：]{2,24}?)(?:这篇|那篇|这份|那份)?(?:笔记|文档)?(?:里面|里边|里|中|后面|末尾|最后).{0,40}?(?:加|补|添|写上|写进|改成|改为|改一下|删掉|去掉|换成)/u.exec(text)
+  if (!match) return undefined
+  // 只看他要写到哪里：“加一条：如何使用客户系统”里的客户系统是内容，不是去处。
+  const target = text.slice(0, match.index + match[0].length + 8).split(/[:：“"「]/u)[0]
+  if (/任务|待办|提醒我|客户管理|客户库|客户系统|管理系统|crm|工作台/iu.test(target)) return undefined
+  const key = titleKey(match[1])
   if (key.length < 3) return undefined
-  // 名字要对得上，前面带日期、编号的也认；只对上一半的（客户系统 / 客户系统操作指南）不认。
-  return titles.find((title) => titleKey(title).replace(/^\d+/u, '') === key.replace(/^\d+/u, ''))
+  // 名字要对得上。他没说日期、编号时，标题前面带日期、编号的也认；说了就必须一样（2026年计划 / 2025年计划）。
+  return titles.find((title) => titleKey(title) === key) ??
+    (/^\d/u.test(key) ? undefined : titles.find((title) => titleKey(title).replace(/^\d+/u, '') === key))
 }

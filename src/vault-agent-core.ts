@@ -2025,7 +2025,7 @@ export function isOnlyFileErrand(answer: string): boolean {
 /** “不要看我的笔记”“只根据这次对话回答”：说了就不再催着去找。 */
 export function deniesNotes(question: string): boolean {
   const text = question.normalize('NFKC').replace(/\s+/g, '')
-  return /(?:不要|别|不用|不必|无需|不准|不许|不想)[^,，。;；!?]{0,6}(?:看|读|翻|查|用|找|搜|参考|引用|结合|带)[^,，。;；!?]{0,8}(?:笔记|资料|文件|库|档案|文档|记录)/u.test(text) ||
+  return /(?:不要|别|不用|不必|无需|不准|不许|不想|不看|不读|不翻|不查|不参考|不结合)(?!忘|漏|落)[^,，。;；!?]{0,14}(?:笔记|资料|文件|库|档案|文档|记录)/u.test(text) ||
     /只(?:根据|用|按|看)[^,，。;；!?]{0,12}(?:对话|聊天|我(?:给|发|贴|说)|这段|下面)/u.test(text)
 }
 
@@ -2047,16 +2047,18 @@ export function deniesRecord(answer: string): boolean {
 /** 他要的是一份写出来的东西，不是问一件旧事、一个概念，也不是接着改刚写好的。 */
 export function asksForDraft(question: string): boolean {
   const text = question.normalize('NFKC').replace(/\s+/g, '')
+  // “写条朋友圈，讲讲为什么不要海投”：明说要写一份的，后面带“为什么”也算。
+  if (/(?:写|起草|拟|设计|策划|做|出)(?:一|两|三|四|五|几|\d+)?(?:条|篇|段|个|份|版|套|封)(?!人|月|星期)/u.test(text) && !/翻译/u.test(text) && !revisesAnswer(text)) return true
   return /写|起草|草拟|拟一|设计|策划|方案|计划|文案|口播|大纲|准备|复盘/u.test(text) &&
-    !/写过|写的|什么时候|哪[篇份天个]|有没有|为什么|是怎么|什么是|什么叫|什么意思|翻译/u.test(text) && !revisesAnswer(text)
+    !/写过|写的|写得|什么时候|哪[篇份天个]|有没有|为什么|是怎么|什么是|什么叫|什么意思|翻译/u.test(text) && !revisesAnswer(text)
 }
 const revisesAnswer = (text: string): boolean =>
   /刚才|刚刚|刚写|上面|这一?[段句版]|改通顺|润色|再(?:短|长|改|来|写|口语|精简|具体|正式|活泼)/u.test(text)
 
-/** 问的是他自己的事：“我后来为什么停了”“我现在最大的问题是什么”。 */
+/** 问的是他自己的事：“我后来为什么停了”“我现在最大的问题是什么”。“给我讲个笑话”“我想学做网站”不算。 */
 function asksAboutSelf(question: string): boolean {
-  const text = question.normalize('NFKC').replace(/\s+/g, '')
-  return /我(?!们)/u.test(text) && /什么|怎么|哪|多少|有没有|几[个次篇场]|到哪|吗/u.test(text) && !revisesAnswer(text)
+  const text = question.normalize('NFKC').replace(/\s+/g, '').replace(/我想(?:知道|问)|(?:给|帮|跟|和|陪|教|告诉|对)我/gu, '')
+  return /我(?!们|想|要|只是|打算|觉得)/u.test(text) && /什么|怎么|哪|多少|有没有|几[个次篇场]|到哪|吗/u.test(text) && !revisesAnswer(text)
 }
 
 /**
@@ -2079,7 +2081,7 @@ export function draftedFromSnippets(question: string, answer: string): boolean {
  * AI 偶尔把自己盘算下一步的英文漏进回答（“user asks… Must call read_note… tool call”）。
  * 至少要提到一次内部工具，光有 per the rules、not final 这类普通英文不算；他要的就是英文时也不管。
  */
-const LEAKED_TOOL = /\btool calls?\b|\bread_note\b|\bvault_search\b|\bvault read\b/iu
+const LEAKED_TOOL = /\bread_note\b|\bvault_search\b|\bvault read\b|\btool calls?\b(?=[^]*\b(?:must call|not final|per rules)\b)|\b(?:must call|not final|per rules)\b(?=[^]*\btool calls?\b)/iu
 const LEAKED_ASIDE = /\buser (?:asks|wants|asked|said)\b|\bneed (?:vault |to )?(?:read|call|search)\b|\bmust call\b|\bper (?:the )?rules\b|\bnot final\b/giu
 export function withoutLeakedThought(question: string, answer: string): string | undefined {
   if (/英文|英语|翻译|english|translate/iu.test(question) || (question.match(/[a-z]/giu)?.length ?? 0) > question.length * 0.4) return undefined
