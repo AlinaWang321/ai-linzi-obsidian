@@ -196,6 +196,14 @@ const NOTE_OBJECT =
   /(?:当前|这篇|这份|这个|正在打开的|刚打开的|我打开的|屏幕上的).{0,8}(?:笔记|文档|文件|文章|逐字稿|稿子|内容|记录|会议|周报|日报|复盘)/u
 const PASTED_TEXT_MIN_CHARS = 800
 
+/** “不要用这篇、不用当前笔记”：只认否定词紧跟着“用”和笔记，不碰“不要用太正式的语气改这篇”。 */
+const REFUSES_CURRENT_NOTE = new RegExp(
+  `(?:(?:不要|别|不得|不必|无需|不用|先别|先不)(?:再)?(?:用|使用|看|管|参考|读)?(?:到|上|我)?${CURRENT_NOTE_SOURCE})`, 'u')
+
+export function refusesCurrentNote(text: string): boolean {
+  return REFUSES_CURRENT_NOTE.test(text.normalize('NFKC').replace(/\s+/g, ''))
+}
+
 /**
  * 明确点名“当前这篇笔记”。“这段文字”和贴了一大段内容的消息不算：那多半是
  * 在说用户自己贴的文字，交给 AI 结合手边文件清单判断。

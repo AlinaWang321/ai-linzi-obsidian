@@ -4,7 +4,9 @@ import {
   buildSceneFiles,
   EXCLUDED_CURRENT_NOTE_MESSAGE,
   findDeniedPathInRequest,
+  findOverclaimedRead,
   findUnreadSceneClaim,
+  sourcesBehindAnswer,
   normalizeScenePath,
   resolveSceneRef,
   resolveSceneRefsInPlanText,
@@ -373,6 +375,7 @@ import {
   isAllUserContentSourceExplicitlyDenied,
   isCurrentNoteSourceExplicitlyDenied,
   namesCurrentNote,
+  refusesCurrentNote,
   resolveCurrentNoteReference,
   keepStrongestSources,
   selectLockedConversationSource,
@@ -4220,6 +4223,9 @@ class ChatView extends ItemView {
       link.onclick = (event) => {
         event.preventDefault()
         const file = this.app.vault.getAbstractFileByPath(path)
+        // 只是点开看看，不等于让 AI 重新用它；关掉再自己打开才算恢复。
+        const excluded = this.excludedPaths.get(normalizeScenePath(path))
+        if (excluded) excluded.closedSince = false
         if (file instanceof TFile) void this.app.workspace.getLeaf('tab').openFile(file)
         else new Notice('这篇笔记已经移动或删除，打不开了')
       }
@@ -4486,8 +4492,11 @@ class ChatView extends ItemView {
   /** 最近一次查资料的那一轮；只看了搜索片段、没打开全文也算。用户点 × 之前的不算。 */
   private lastSourcedTurn(): LastSourcedTurn | undefined {
     const recent = this.messages.slice(Math.max(this.historyCutIndex(), this.messages.length - 6))
-    const message = recent.reverse().find((item) => item.vaultSources?.length)
-    return message && { openNotePath: message.openNotePath, sources: message.vaultSources ?? [] }
+    for (const message of recent.reverse()) {
+      const sources = sourcesBehindAnswer(message.vaultSources ?? [], message.parts.map((part) => part.text).join(''))
+      if (sources.length > 0) return { openNotePath: message.openNotePath, sources }
+    }
+    return undefined
   }
 
   /** 材料标签和清单里的“上一篇”：刚才聊过、现在没打开的那篇。最多往前看 20 条。 */
@@ -9964,18 +9973,21 @@ class ChatView extends ItemView {
             knownPaths: new Set([...known, ...sceneFiles.map((file) => normalizeScenePath(file.path))
               .filter((path) => known.has(normalizeScenePath(ledger.currentPath(path))))]),
           })
+          const overclaimed = claimed ? undefined : findOverclaimedRead(lastText, ledger.toReceipt().items)
           const current = sceneFiles.find((file) => file.role === 'current')
           // 用户点名问当前这篇、AI 却一份都没读：同样提醒一次，读不读仍由它判断。
           const skippedCurrent = current && known.size === 0 && !ledger.usedSearch() &&
-            namesCurrentNote(input.question) &&
+            namesCurrentNote(input.question) && !refusesCurrentNote(input.question) &&
             resolveCurrentNoteReference(input.question, false) !== 'none'
-          if ((claimed || skippedCurrent) && !sceneReminded && round < maxRounds - 1 && !toolBudgetExhausted) {
+          if ((claimed || skippedCurrent || overclaimed) && !sceneReminded && round < maxRounds - 1 && !toolBudgetExhausted) {
             sceneReminded = true
             pendingRetryReason = 'scene_unread'
             continue
           }
           if (claimed) {
             lastText = `${lastText.trim()}\n\n> 这次其实没有读到《${claimed.title}》，上面的内容没有依据它的原文。`
+          } else if (overclaimed) {
+            lastText = `${lastText.trim()}\n\n> 《${overclaimed.title}》这次只看了${overclaimed.kind === 'search' ? '搜索到的片段' : '一部分'}，没有读完全文。`
           } else if (sceneClaimUnfixed) {
             lastText = `${lastText.trim()}\n\n> ${ledger.deliveredAnything()
               ? '这次只读了文件，没有真的改动任何文件。'

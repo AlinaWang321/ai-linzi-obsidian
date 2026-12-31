@@ -19,6 +19,8 @@ export interface ReadReceipt {
   items: ReadReceiptItem[]
   /** 真的在库里搜过，但一份相关的都没有。 */
   searchedNothing?: true
+  /** 本机索引还没建完就搜的，没找到不等于没有。 */
+  indexing?: true
   /** 太多显示不下的，只留路径；点 × 时用来判断这份有没有用过。 */
   more?: string[]
 }
@@ -56,6 +58,7 @@ export class ReadLedger {
   private inline = new Map<string, ReadReceiptItem>()
   private renames: ((path: string) => string)[] = []
   private searched = false
+  private indexing = false
 
   /** 重复喂同一批结果不会重复计数。 */
   absorb(results: VaultAgentToolResult[]): void {
@@ -72,6 +75,7 @@ export class ReadLedger {
       if (result.name === 'read_note') this.addRead(data)
       if (result.name === 'vault_search' && Array.isArray(data.matches)) {
         this.searched = true
+        this.indexing ||= isRecord(data.index) && data.index.complete === false
         for (const match of data.matches) {
           if (isRecord(match) && typeof match.path === 'string') this.addSearch(match.path)
         }
@@ -204,7 +208,7 @@ export class ReadLedger {
     return {
       items: withDistinctTitles(items.slice(0, READ_RECEIPT_MAX_ITEMS), this.nearby),
       ...(more.length > 0 ? { more } : {}),
-      ...(this.searched && items.length === 0 ? { searchedNothing: true as const } : {}),
+      ...(this.searched && items.length === 0 ? { searchedNothing: true as const, ...(this.indexing ? { indexing: true as const } : {}) } : {}),
     }
   }
 
@@ -307,7 +311,8 @@ export function readReceiptParts(receipt: ReadReceipt): ReadReceiptPart[] {
   if (empty.length > 0) groups.push([...listTitles(empty, 3), { text: '里没读到文字' }])
   if (search.length > 0) groups.push([{ text: '只看了' }, ...listTitles(search, 3), { text: '的片段，没读全文' }])
   if (groups.length === 0) {
-    return [{ text: receipt.searchedNothing ? '在库里找过，没找到相关的笔记' : '这次直接回答，没有读文件' }]
+    return [{ text: !receipt.searchedNothing ? '这次直接回答，没有读文件'
+      : receipt.indexing ? '在库里找过，暂时没找到；笔记还在本机建索引，过一会儿再问一次会更准' : '在库里找过，没找到相关的笔记' }]
   }
   return groups.flatMap((group, index) => (index > 0 ? [{ text: ' · ' }, ...group] : group))
 }

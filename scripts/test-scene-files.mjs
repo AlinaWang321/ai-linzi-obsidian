@@ -178,6 +178,14 @@ assert.equal(format([search, page('a/甲.md', 0, 5, 5)]), '读了《甲》全文
 const nothing = { callId: 'n', name: 'vault_search', ok: true, output: JSON.stringify({ matches: [] }) }
 assert.equal(format([nothing]), '在库里找过，没找到相关的笔记')
 assert.equal(format([nothing, page('a/甲.md', 0, 5, 5)]), '读了《甲》全文', '换个说法找到了，就不说没找到')
+assert.match(format([{ ...nothing, output: JSON.stringify({ index: { complete: false }, matches: [] }) }]), /暂时没找到；笔记还在本机建索引/)
+assert.deepEqual(scene.sourcesBehindAnswer([{ path: '客户/林岚_咨询记录.md', kind: 'search' }, { path: '客户/周启明_咨询记录.md', kind: 'search' }, { path: 'a.md', kind: 'read' }], '林岚的年会预算是 18 万').map((x) => x.path), ['客户/林岚_咨询记录.md', 'a.md'], '顺带搜出来、没用到的客户不带到下一轮')
+{
+  const items = [{ title: '甲方案', path: 'a/甲方案.md', kind: 'search' }, { title: '乙长文', path: 'a/乙长文.md', kind: 'read', full: false }, { title: '丙笔记', path: 'a/丙笔记.md', kind: 'read', full: true }]
+  assert.equal(scene.findOverclaimedRead('我读完了《甲方案》。', items)?.title, '甲方案')
+  assert.equal(scene.findOverclaimedRead('我通读了《乙长文》全文。', items)?.title, '乙长文')
+  for (const fine of ['我读完了《丙笔记》。', '我只看了《甲方案》的片段。', '我没有读《甲方案》。', '《甲方案》里提到报价。', '我读了《乙长文》前 2,000 字。', '我看了《乙长文》。']) assert.equal(scene.findOverclaimedRead(fine, items), undefined, fine)
+}
 assert.equal(format([{ ...nothing, ok: false }]), '这次直接回答，没有读文件', '搜索报错不算找过')
 {
   const ledger = new receipt.ReadLedger()

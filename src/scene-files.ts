@@ -37,6 +37,17 @@ export interface LastSourcedTurn {
   sources: { path: string; kind?: string; attached?: boolean }[]
 }
 
+/**
+ * 搜索会顺带搜出别的客户。没读正文、答案里也没提到的，和这条回答无关，不能让下一句“这个客户”指到他身上。
+ */
+export function sourcesBehindAnswer<T extends { path: string; kind?: string }>(sources: T[], answer: string): T[] {
+  return sources.filter((source) => {
+    if (source.kind !== undefined && source.kind !== 'search') return true
+    const names = sceneFileTitle(source.path).split(/[\s_\-—·、，（）()【】[\]]+/u).filter((name) => name.length >= 2)
+    return names.some((name) => answer.includes(name))
+  })
+}
+
 /** 上次查资料以后，用户换没换笔记；上次用的是不是清单里那篇，还是在库里另外找的。 */
 export function relateToLastTurn(input: {
   currentPath?: string
@@ -385,6 +396,29 @@ export function findDeniedPathInRequest(
     }
   }
   return fromOutput(body.taskMemory)
+}
+
+/**
+ * AI 说读完了某份，其实只搜到片段或只读了开头。按真正交给它的内容核对，返回第一份说过头的。
+ */
+export function findOverclaimedRead(
+  answer: string,
+  items: { title: string; path?: string; kind: string; full?: boolean }[],
+): { title: string; path?: string; kind: string } | undefined {
+  const sentences = answer.split(/[。！？!?\n]/u)
+  return items.find((item) => {
+    if (item.full || item.kind === 'inline') return false
+    const title = item.path ? sceneFileTitle(item.path) : item.title
+    if (title.length < 2) return false
+    const claim = item.kind === 'search'
+      ? /读了|读完|读过|看了|看完|看过|通读|全文|从头到尾/u
+      : /读完|看完|通读|全文|从头到尾|完整(?:地)?(?:读|看)/u
+    return sentences.some((sentence) => {
+      const at = sentence.indexOf(title)
+      if (at < 0 || NOT_READ.test(sentence) || /片段|摘要|部分|开头|前面|前\s*[\d,，]+/u.test(sentence)) return false
+      return claim.test(sentence.slice(Math.max(0, at - 16), at + title.length + 16))
+    })
+  })
 }
 
 const READ_VERB = '(?:读了|读完|读过|看了|看完|看过|根据|基于|依据|按照|参考了|结合了|从)'
