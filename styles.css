@@ -744,6 +744,29 @@
   background: transparent;
 }
 
+/* 第一次的说明：纯文字，不套框；「知道了」和上面几个文字按钮同一种样子。 */
+.ai-linzi-search-first-notice {
+  padding: 0 2px 6px;
+  color: var(--text-muted);
+  font-size: var(--font-ui-smaller);
+  line-height: 1.5;
+}
+
+.ai-linzi-root .ai-linzi-composer .ai-linzi-search-first-notice button {
+  height: auto;
+  margin-left: 8px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  box-shadow: none;
+  color: var(--text-normal);
+  font-size: inherit;
+  line-height: inherit;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+
 /* 「AI 可以看」标签行：纯文字加一个 ×，不套框；名字太长时省略，悬停看完整路径。 */
 .ai-linzi-scene-tags {
   display: flex;

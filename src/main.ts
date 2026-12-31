@@ -496,6 +496,8 @@ interface AiLinziSettings {
   tokenSecretId: string
   /** 技能产出落盘的文件夹(相对 vault 根) */
   outputFolder: string
+  /** 「写东西前会先翻你的笔记」这句说明已经看过。 */
+  searchFirstNoticeSeen?: boolean
   /** 公众号一键配图使用的专属人偶参考图，只保存用户 Vault 内的路径 */
   illustrationCharacterReferencePath: string
   /** 选题雷达默认受众(跑一次后自动记住;历史key沿用defaultNiche兼容旧设置) */
@@ -618,6 +620,10 @@ interface PluginCapabilities {
     chat?: {
       /** 由 AI 自己决定读哪篇；没有这项或 available 不为 true 时，一切照旧流程。 */
       aiReadsFiles?: {
+        available?: boolean
+      }
+      /** 写东西前先翻用户的笔记；规则在云端，这里只用来决定要不要显示第一次的说明。 */
+      searchFirst?: {
         available?: boolean
       }
       currentNote?: {
@@ -2800,6 +2806,11 @@ export default class AiLinziPlugin extends Plugin {
     return this.capabilitiesCache?.data.features?.chat?.aiReadsFiles?.available === true
   }
 
+  /** 云端已对这个账号打开「先翻笔记再写」。 */
+  searchFirstCached(): boolean {
+    return this.aiReadsFilesCached() && this.capabilitiesCache?.data.features?.chat?.searchFirst?.available === true
+  }
+
   /** 发送用：有旧清单就先用旧的、后台再刷新，不为一个开关让用户多等一次网络。 */
   async aiReadsFiles(signal?: AbortSignal): Promise<boolean> {
     if (this.capabilitiesCache) {
@@ -3095,6 +3106,7 @@ class ChatView extends ItemView {
   private sendBtn!: HTMLButtonElement
   private authorizedContentBtn!: HTMLButtonElement
   private authorizedContentStatusEl!: HTMLElement
+  private searchFirstNoticeEl?: HTMLElement
   /** composer 上的「技能」按钮，供二级菜单在键盘唤起时定位（0.7.71）。 */
   private skillMenuBtn?: HTMLElement
   /** 顶栏副标题位：未连接时是标语，连上后换成「编号 · 积分」（0.7.71）。 */
@@ -3218,6 +3230,8 @@ class ChatView extends ItemView {
     // 因此拖拽有效区自动覆盖整张卡(含标签区与控制条),绑定点未变。
     const footer = root.createDiv({ cls: 'ai-linzi-footer ai-linzi-composer' })
 
+    this.searchFirstNoticeEl = footer.createDiv({ cls: 'ai-linzi-search-first-notice' })
+    this.searchFirstNoticeEl.hide()
     this.authorizedContentStatusEl = footer.createDiv({
       cls: 'ai-linzi-authorized-content-status',
     })
@@ -5044,8 +5058,27 @@ class ChatView extends ItemView {
     clearBtn.onclick = () => this.clearAuthorizedContent()
   }
 
+  /** 第一次用之前说清楚：会翻哪里、内容会发到哪里、怎么不让它翻。点「知道了」以后不再出现。 */
+  private renderSearchFirstNotice(): void {
+    const el = this.searchFirstNoticeEl
+    if (!el) return
+    const show = this.plugin.searchFirstCached() && this.plugin.settings.searchFirstNoticeSeen !== true
+    el.toggle(show)
+    if (!show || el.childElementCount > 0) return
+    el.createSpan({
+      text: '写方案、写内容时，AI霖子 会先翻你库里的笔记，用到的内容会发给云端 AI 处理。不想让它翻，就说一句“不要看我的笔记”。',
+    })
+    const seen = el.createEl('button', { text: '知道了', attr: { type: 'button' } })
+    seen.onclick = () => {
+      this.plugin.settings.searchFirstNoticeSeen = true
+      void this.plugin.saveSettings()
+      el.hide()
+    }
+  }
+
   /** 输入框上方：AI 现在可以看哪几份。点 × 后由本机拦住，AI 读不到。 */
   private renderSceneTags(): void {
+    this.renderSearchFirstNotice()
     interface SceneTag { label: string; title: string; path?: string; tooltip: string; hint?: string; remove: () => void }
     const tags: SceneTag[] = []
     const seen = new Set<string>()
