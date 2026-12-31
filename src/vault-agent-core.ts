@@ -230,6 +230,8 @@ export type VaultAnswerRetryReason =
   | 'stalled_write_flow'
   /** 0.7.121：批量清单还有未读文件。与 deferred_answer 分开，服务端才能给出不自相矛盾的纠正。 */
   | 'batch_unread_remaining'
+  /** 回答里说用了手边某份文件，本轮却没有任何读取回执。 */
+  | 'scene_unread'
 
 /**
  * 跨用户轮次的 Vault 任务状态（2026-08-17 阶段 A）。
@@ -297,6 +299,8 @@ export interface VaultBatchCheckpoint {
   pauseReason?: VaultBatchPauseReason
   /** 已完整读到文件末尾的来源。 */
   completedPaths: VaultWriteSnapshot[]
+  /** 上面这些里，文件太长、只读到前面一部分的。 */
+  truncatedPaths?: string[]
   /** 已读了一部分、续跑时需要从 nextOffset 接上的长文件。 */
   readProgress: VaultBatchReadProgress[]
   /** 读取失败的真实路径与最小错误摘要；再次成功读取后自动移除。 */
@@ -311,6 +315,8 @@ export interface VaultBatchCheckpoint {
 export interface VaultBatchProgressSummary {
   total: number
   completed: number
+  /** completed 里太长没读完的份数。 */
+  truncated: number
   inProgress: number
   failed: number
   pendingFolders: number
@@ -416,6 +422,9 @@ export function storedPendingVaultTask(value: unknown): PendingVaultTask | null 
           .filter((item): item is VaultBatchReadProgress => Boolean(item))
           .slice(-maxCandidates)
       : []
+    const truncatedPaths = Array.isArray(stored.truncatedPaths)
+      ? stored.truncatedPaths.map(normalizeVaultRelativePath).filter((path): path is string => Boolean(path)).slice(-maxCandidates)
+      : []
     const failures = Array.isArray(stored.failures)
       ? stored.failures
           .map((item): VaultBatchFailure | null => {
@@ -459,6 +468,7 @@ export function storedPendingVaultTask(value: unknown): PendingVaultTask | null 
       status: status === 'running' ? 'paused' : status,
       ...(status === 'running' ? { pauseReason: 'restart' as const } : pauseReason ? { pauseReason } : {}),
       completedPaths,
+      ...(truncatedPaths.length > 0 ? { truncatedPaths } : {}),
       readProgress,
       failures,
       folderProgress,
@@ -499,6 +509,7 @@ export function vaultBatchProgress(task: PendingVaultTask): VaultBatchProgressSu
   return {
     total: task.candidatePaths.length,
     completed: completed.size,
+    truncated: (task.batch.truncatedPaths ?? []).filter((path) => completed.has(path)).length,
     inProgress: inProgress.size,
     failed: failed.size,
     pendingFolders: task.batch.folderProgress.length,
@@ -636,7 +647,11 @@ export function vaultBatchUnreadDisclosure(task: PendingVaultTask | null): strin
   const detail = unreadFiles.length > 0
     ? `清单里另有 ${unreadFiles.length} 份没有读完、也没有纳入：${vaultBatchFilenames(unreadFiles, 5)}。`
     : `另有 ${unread.pendingFolders.length} 个目录没有翻完。`
-  return `> ℹ️ **这次结果只基于已经读完的 ${progress.completed} 份文件。** ${detail}需要把它们也算进来时，告诉我要补读哪几份。`
+  const whole = progress.completed - progress.truncated
+  const basis = progress.truncated === 0
+    ? `已经读完的 ${whole} 份文件`
+    : `${whole > 0 ? `已经读完的 ${whole} 份文件，和 ` : ''}${progress.truncated} 份太长、只读了前面一部分的文件`
+  return `> ℹ️ **这次结果只基于${basis.startsWith('已') ? '' : ' '}${basis}。** ${detail}需要把它们也算进来时，告诉我要补读哪几份。`
 }
 
 export function resumeVaultBatchTask(task: PendingVaultTask, now: number): PendingVaultTask {
@@ -708,7 +723,7 @@ export function resetVaultBatchForColdResume(
 
 export function markVaultBatchRead(
   task: PendingVaultTask,
-  input: { snapshot: VaultWriteSnapshot; nextOffset: number | null; totalChars?: number },
+  input: { snapshot: VaultWriteSnapshot; nextOffset: number | null; totalChars?: number; truncated?: boolean },
   now: number,
 ): PendingVaultTask {
   if (!task.batch) return task
@@ -716,6 +731,8 @@ export function markVaultBatchRead(
   const failures = task.batch.failures.filter((item) => item.path !== path)
   const completedPaths = task.batch.completedPaths.filter((item) => item.path !== path)
   const readProgress = task.batch.readProgress.filter((item) => item.path !== path)
+  const truncatedPaths = (task.batch.truncatedPaths ?? []).filter((item) => item !== path)
+  if (input.truncated && input.nextOffset === null) truncatedPaths.push(path)
   if (input.nextOffset === null) completedPaths.push(input.snapshot)
   else readProgress.push({ ...input.snapshot, nextOffset: input.nextOffset, totalChars: input.totalChars })
   const nextBatch: VaultBatchCheckpoint = {
@@ -723,6 +740,7 @@ export function markVaultBatchRead(
     status: 'running',
     pauseReason: undefined,
     completedPaths: completedPaths.slice(-VAULT_BATCH_TASK_MAX_CANDIDATES),
+    truncatedPaths: truncatedPaths.length > 0 ? truncatedPaths.slice(-VAULT_BATCH_TASK_MAX_CANDIDATES) : undefined,
     readProgress: readProgress.slice(-VAULT_BATCH_TASK_MAX_CANDIDATES),
     failures,
     checkpointSeq: task.batch.checkpointSeq + 1,
@@ -1015,6 +1033,11 @@ const TOOL_BLOCK_RE =
   /<<<VAULT_TOOL_CALLS>>>\s*([\s\S]*?)\s*<<<VAULT_TOOL_CALLS_END>>>/g
 const PLAN_BLOCK_RE =
   /<<<VAULT_ORGANIZE_PLAN>>>\s*([\s\S]*?)\s*<<<VAULT_ORGANIZE_PLAN_END>>>/g
+
+/** 模型偶尔把标记写成 Obsidian 双链那样的 [[VAULT_TOOL_CALLS]]，先改回约定的写法再解析，免得当成回答显示出来。 */
+export function normalizeVaultMarkers(text: string): string {
+  return text.replace(/\[\[(VAULT_(?:TOOL_CALLS|ORGANIZE_PLAN)(?:_END)?)\]\]/gu, '<<<$1>>>')
+}
 
 function stripStrayVaultPlanMarkers(text: string): string {
   return text
@@ -1429,6 +1452,49 @@ export function buildVaultExecuteFailureToolResult(
   }
 }
 
+function withoutCodeFence(text: string): string {
+  return text.split('\n').filter((line) => !/^\s*```(?:json)?\s*$/u.test(line)).join('\n').trim()
+}
+
+/**
+ * AI 偶尔漏了外面的标记，只剩 {"calls":[…]}，或者只写出参数 {"path":"@2"}。
+ * 只认本机已有的工具、手边文件的代号，补成正常的读取申请，照样走权限、点 × 和路径检查；其他 JSON 原样留着。
+ */
+export function completeBareSceneRead(text: string): string {
+  if (text.includes('<<<')) return text
+  const wrap = (calls: unknown[]) => `<<<VAULT_TOOL_CALLS>>>\n${JSON.stringify({ calls })}\n<<<VAULT_TOOL_CALLS_END>>>`
+  const bare = withoutCodeFence(text)
+  // 前面最多带一句“我先看一下”；长回答末尾的、举例或照抄用户的 JSON 不是请求。
+  const at = bare.search(/\{\s*"(?:calls"\s*:\s*\[|path"\s*:\s*"@\d)/u)
+  const lead = bare.slice(0, Math.max(0, at))
+  if (at < 0 || lead.length > 60 || /示例|例如|比如|格式|写法/u.test(lead)) return text
+  if (lead && !/(?:我|先|再).{0,24}(?:看|读|查|找|搜|打开)/u.test(lead)) return text
+  const calls = safeJsonObject(bare.slice(at))?.calls
+  if (Array.isArray(calls)) {
+    return calls.length > 0 &&
+      calls.every((call) => TOOL_NAMES.has((call as { name?: VaultAgentToolName } | null)?.name as VaultAgentToolName))
+      ? wrap(calls)
+      : text
+  }
+  const reads = bare.slice(at).split(/\s*\n\s*/u).map((line) => {
+    const args = /^\{.*\}[,，]?$/u.test(line) ? safeJsonObject(line.replace(/[,，]$/u, '')) : null
+    return args && /^@\d{1,2}$/u.test(String(args.path)) &&
+      Object.keys(args).every((key) => ['path', 'offset', 'maxChars'].includes(key)) ? args : null
+  })
+  if (reads.some((args) => !args)) return text
+  return wrap(reads.map((args, index) => ({ id: `bare-${index + 1}`, name: 'read_note', arguments: args })))
+}
+
+/**
+ * 什么都没说，按空回答处理：只有标点（真 AI 回过“[[?]]”），或者用户没要 JSON、整段却只是一小截 {"?":"No"}。
+ * 表情和 ✓ ✗ 算有内容。
+ */
+export function isBlankAnswer(text: string, question = ''): boolean {
+  if (!/[\p{L}\p{N}\p{Extended_Pictographic}✓✗√×]/u.test(text)) return true
+  const bare = withoutCodeFence(text)
+  return /^\{[^{}[\]]{0,40}\}$/u.test(bare) && safeJsonObject(bare) !== null && !/json|代码|格式|字段/iu.test(question)
+}
+
 export function extractVaultToolCalls(text: string): VaultToolCallExtraction {
   const calls: VaultAgentToolCall[] = []
   let invalid = false
@@ -1826,21 +1892,57 @@ function isActionAnnouncementSentence(sentence: string): boolean {
   // 于是「我现在需要继续读取剩下的档案」这种典型空承诺被豁免掉。
   if (/^(?:如果|若|要是|需要的话|需要我|要不要|想不想)/.test(last)) return false
   if (/(?:吗|呢)[？?]?$/.test(last) && !/我(?:现在|马上|立刻|这就|接下来)/.test(last)) return false
+  // “你把大纲发我，我再帮你确认”：轮到用户动手，不是 AI 没做完。“你发给我的文件”“你发给我了”不算。
+  const handover = '(?:发|贴|补充|补|提供|交|传|告诉)'
+  const asksUser = new RegExp(
+    `(?:(?:你|您|请|麻烦|把|将)[^,，]{0,24}${handover}(?:一下|给)?(?:我|过来|上来|出来|来)|` +
+    `(?:你|您|请|麻烦)[^,，]{0,24}${handover}(?:一下|一份))(?!的|了)[^,，]{0,12}[,，]` +
+    '(?:.{0,20}[,，])?我(?:再|就|会|来|马上|可以)',
+  )
+  if (asksUser.test(last)) return false
+  // 替用户写的话：“接下来我们可以一起梳理重点”。前面还有“我先读完”的仍算没做完。
+  if (/我们[^,，]{0,16}(?:可以|一起)/.test(last) &&
+    !/我(?!们)[^,，]{0,4}(?:先|现在|马上|立刻|这就|再|来|去|继续|会)/.test(last)) return false
   // 「还剩/还有 X 没读完」＝宣告剩余工作，本身就是「本轮没做完」的自白
   // （小A案第二轮：「逐字稿还剩一段需要读完」）。
   if (/(?:还剩|还有|剩余|尚未|还没)[^，,；;]{0,16}(?:读|看|核|查|处理|整理|完成)/.test(last)) {
     return true
   }
+  // “我先查了大纲，第一节讲定位”：查完了、后面就是结果；剩下的半句还在说要去做，才算没做完。
+  const rest = last.replace(/我(?:先|再|又|刚才?|已经)*(?:把[^,，]{0,16})?(?:查|读|看|搜|翻|找|核对|检索|统计)(?:完|过|到)*了[^,，]*/g, '我')
   return (
-    /我/.test(last) &&
+    /我/.test(rest) &&
     // 0.7.66 增补「同时」（小A案：「同时我核实一下 Wiki…」）。
-    /(?:继续|接下来|然后|稍后|随后|下一步|现在|马上|立刻|这就|先|再|同时)/.test(last) &&
+    /(?:继续|接下来|然后|稍后|随后|下一步|现在|马上|立刻|这就|先|再|同时)/.test(rest) &&
     // 0.7.66 扩表：读/提炼/核实/处理/建档 是本机动作；「再给你/发给/交给 一份
     // 方案」是交付式拖延（小A案：「确认无重复后，我再给你一份待确认方案」）。
     /(?:读|阅|检索|搜索|查|核对|核实|翻阅|梳理|整理|归类|提炼|生成|输出|追加|写入|补进|补充|更新|扫描|统计|建档|处理|给你|发给|交给)/.test(
-      last,
+      rest,
     )
   )
+}
+
+/** “两条建议、3 个选题”这类说要给几条东西的说法。 */
+const LIST_PROMISE = '(?:[一二两三四五六七八九十几]|\\d+)(?:条|个|点|段|份|版|句)[^,:。!?;只第]{0,6}' +
+  '(?:建议|思路|方向|选题|标题|话术|要点|做法|办法|方案|例子|步骤|文案)'
+const LIST_PROMISE_ONLY = new RegExp(
+  '^(?:[^,:。!?]{1,6},)?我(?:会|来|将|先|现在|这就)(?:先|再)?' +
+  '(?:(?:针对|根据|按照?|结合|基于|围绕|就|从|用|帮|为|替)[^,:。!?;只第]{1,40})?' +
+  `(?:给|提|列|写|整理|总结)(?:你|您|出|一下|成){0,2}${LIST_PROMISE}[。!]?$`,
+)
+/** 开场白“我先给你两条建议：”，后面真的写出来了：冒号后面有内容，或者一条条列着。写入任务里的“我先给你一份方案，确认后再写入”不算。 */
+const LIST_INTRO = new RegExp(
+  '^(?:[^,:。!?]{1,6},)?我先给[你您][^,:。!?;]{0,12}(?:[一二两三四五六七八九十几]|\\d+)(?:条|个|点|段|句)[^,:。!?;只第]{0,6}' +
+  '(?:建议|思路|方向|选题|标题|话术|要点|例子|文案)(?::(?!稍等|请稍)(?=.{4,})|[,。](?=[-*•#]*(?:第?一|首先|1).{8,}))',
+)
+
+/**
+ * 整篇只有一句“我会针对这篇给两条建议。”，建议却没写出来。
+ * 问句、带冒号或逗号接着往下写的都不算；调用方只在普通问答里用，最多催一次。
+ */
+export function isPromisedListOnly(answer: string): boolean {
+  const text = answer.normalize('NFKC').replace(/\s+/g, '').trim()
+  return text.length <= 60 && LIST_PROMISE_ONLY.test(text)
 }
 
 /**
@@ -1850,24 +1952,106 @@ function isActionAnnouncementSentence(sentence: string): boolean {
  *
  * 0.7.66：短回答改为整篇逐句扫描。旧实现只看收尾句，而空承诺的典型形态是
  * 「我先把全文读完，再生成档案。确认后才写入 Wiki。」——承诺在前，收尾句是
- * 一句安抚，于是整类漏判（柚柠客户档案案，学员连续 4 次拿到承诺没拿到结果）。
+ * 一句安抚，于是整类漏判（建客户档案那次，用户连续 4 次拿到承诺没拿到结果）。
  * 长回答仍只看收尾句：正文里的「我现在把内容整理如下：」是真交付的开场白。
  */
 export function isTrailingActionAnnouncement(answer: string): boolean {
   const english = answer.normalize('NFKC').replace(/\s+/g, ' ').trim().toLocaleLowerCase()
+  // 模型偶尔不发读取请求，只吐一句占位：[[tool request omitted in this environment]]。整篇只有这个时才算。
+  if (/^\[{1,2}[^[\]]{0,20}\b(?:tool|function) (?:request|call|use)s?\b[^[\]]{0,20}\b(?:omitted|removed|hidden|redacted|unavailable)\b[^[\]]{0,60}\]{1,2}\.?$/.test(english)) {
+    return true
+  }
   // Luna 偶尔会在中文承诺后用英文 "a moment" 收尾。它不是结果，而是把本轮
   // 工作推迟到一个并不存在的后台任务；同样拦住第一人称的英文后续承诺。
   if (
     /(?:^|[,，。.!?]\s*)(?:a|one) moment(?: please)?[.!…]*$/.test(english) ||
     /(?:^|[.!?]\s+)(?:i(?:'ll| will| am going to)|let me)\s+(?:now\s+)?(?:continue|check|read|scan|organize|generate|create|update|write|review)\b[^.!?]*[.!?]*$/.test(english)
   ) return true
-  const normalized = answer.normalize('NFKC').replace(/\s+/g, '').trim()
+  // 开场白后面已经有正文的，只看正文：里面还说“我再去读”的照样算没做完。
+  const normalized = answer.normalize('NFKC').replace(/\s+/g, '').trim().replace(LIST_INTRO, '')
   const sentences = normalized.split(/[。！？!?；;]/).filter(Boolean)
   const last = sentences.at(-1)
   if (!last) return false
   const scanned =
     normalized.length <= PROMISE_ONLY_ANSWER_MAX_CHARS ? sentences : [last]
   return scanned.some((sentence) => isActionAnnouncementSentence(sentence))
+}
+
+/**
+ * 最后一句只是说要去看文件，例如“我先看一下你附上的大纲”“先在笔记里查找它”。
+ * 提问、建议、已经做完的事和教用户操作都不算。仍可能看错，所以调用方只提醒一次。
+ */
+export function endsWithFileErrand(answer: string): boolean {
+  const last = (answer.normalize('NFKC').trim().match(/[^。！？!?\n]+[。！？!?]*/gu) ?? [])
+    .map((part) => part.trim()).filter(Boolean).at(-1) ?? ''
+  if (/[?？]$|吗|了|您|建议|可以|需要我|要我|如果|要不要|点击|再按|输入|快捷键/u.test(last)) return false
+  const said = last.replace(/^(?:好的?|明白|收到)[,，]?/u, '')
+  if (/^我(?:现在|这就|先|来|去|再)+(?:把|去|来)?.{0,12}(?:看一下|看一遍|看看|读一下|打开)/u.test(said)) return true
+  // “先帮你查一下课程大纲相关内容。”是 AI 自己要去查；“你把大纲发我。我再帮你看”是在等用户，不算。
+  if (/^我?(?:先|现在|这就)(?:去|来)?(?:帮|给|替)你(?:(?:查|搜|找|翻|读|看)(?:一下|一遍)|(?:查|搜|找|翻)(?:出来|到))[^:]*$/u.test(said)) return true
+  // “我会结合这篇来具体分析。先读这篇笔记。”整段很短、只有打算；“先读这份资料，再约沟通”是给用户的建议。
+  if (answer.trim().length <= 120 && /我(?:会|来|先|去|现在|这就)/u.test(answer) &&
+    /^先(?:去|把)?(?:读|看)(?:完|一下|一遍)?(?:这|那|当前)[^,，你您]{0,10}(?:笔记|文件|文档|逐字稿|档案|资料|记录|附件|原文|全文|内容)[。！!]*$/u.test(said)) return true
+  return !/[你您]/u.test(said) &&
+    /^(?:还?需要|先|再|接着|继续|接下来|下面)/u.test(said) &&
+    /(?:查找|查一下|查询|搜索|搜一下|找一下|找到|读取|读完|读一下|翻一下)/u.test(said) &&
+    /(?:笔记|库里|知识库|原文|全文|文件|附件|档案|资料|记录)/u.test(said)
+}
+
+/**
+ * 整段回复只有一句“我先看一下陈老师这份记录，再帮你分析”，什么都没答。
+ * 比上面那条更确定，所以调用方可以多提醒一次。
+ */
+export function isOnlyFileErrand(answer: string): boolean {
+  const text = answer.normalize('NFKC').trim().replace(/\n+/gu, '。').replace(/\s+/gu, '')
+    // “第1节讲了什么”是在复述问题，不是已经读完、也不是答案里的数字。
+    .replace(/(讲|说|写|聊|提到)了(?=什么|啥|哪|多少)/gu, '$1').replace(/第\d+(?=[节课章篇周条份个])/gu, '第几')
+  // 称“您”的多半是替用户写给客户的话。
+  if (text.length > 80 || /[了:\d您]|结论/u.test(text)) return false
+  const [first = '', ...rest] = text.match(/[^。！!?]+[。！!?]*/gu) ?? []
+  // 后面还有别的话就是已经在答了；只有反问“是这份吗？”、或者再说一遍“需要读一下”不算答。
+  if (!rest.every((sentence) => sentence.endsWith('?') || /^(?:我|还)*需要先?(?:读|看|查|搜|打开)(?:一下|一遍)[^,]*$/u.test(sentence))) return false
+  const clauses = first.replace(/[。！!?]+$/u, '').replace(/^(?!我)[^,]{1,6},/u, '').split(',')
+  // “再帮你分析”“找到后告诉你”是接着许诺；“第一种更合适”是已经在答。
+  return clauses.slice(1).every((clause) =>
+    /^(?:再|然后|接着|之后|结合|确认|确保|看|稍等|请稍等|免得|避免|以免)|^(?:找到|查到|搜到|读完|有结果).{0,14}(?:后|再|就)(?:告诉|给|回复|帮|跟|和)你/u.test(clause)) &&
+    /^我(?:现在|这就|先|来|去|再)+(?:把|去|来)?(?:(?!建议)[^说讲答]){0,14}(?:看一下|看一遍|看看|看完|看.{0,8}(?:篇|份|表|档案|笔记|文件|资料|记录|附件|原文)|(?<!解)读|查|核对|核实|搜|翻|打开|找(?:一下|出来|到|全|齐)|找.{0,14}(?:档案|笔记|文件|资料|记录|附件|原文))/u.test(clauses[0])
+}
+
+/**
+ * 短回答里说自己看不到内容、不确定是哪份。
+ * 只看句子分不出该不该催，所以调用方还要确认：上一问在库里找到过资料、这一问却什么都没查。
+ */
+export function asksUserForContent(answer: string): boolean {
+  const text = answer.normalize('NFKC').replace(/\s+/g, '')
+  if (text.length > 160 || /您/u.test(text)) return false
+  // “是入门课还是进阶课？”列出了选项，是正常的确认。
+  if (/还是[^。!?]{1,20}\?$/u.test(text)) return false
+  return /(?:看不到|没看到|没有看到|还没有|还缺|缺少)[^。!?]{0,20}(?:内容|正文|大纲|资料|笔记|文件|原文|档案|记录)/u.test(text) ||
+    /(?:不|没法|无法|不能)(?:确定|确认|判断)[^。!?]{0,20}(?:哪|对应|具体)/u.test(text)
+}
+
+/** 只是老实说没看到、不确定，没有许诺“我先去查、我再统计”。 */
+export function admitsMissingContent(answer: string): boolean {
+  return asksUserForContent(answer) &&
+    !/我(?:这边|这就|现在|马上)?(?:先|再|去|来|继续|接着|会)/u.test(answer.normalize('NFKC').replace(/\s+/g, ''))
+}
+
+const AMOUNT_ASK = /是\s*多少|多少\s*(?:钱|元|块|万|人|位|名|天|年|岁|周|小时|分钟|节|字)/gu
+const BARE_ASK = /多少\s*(?=$|[?？。,，!！吗呢])/gu
+
+/** 明确在数东西：几篇、多少场、多少订单、统计场次，或者咨询、私教做了多少。答案必须带数量单位。 */
+export function isExplicitCountQuestion(question: string): boolean {
+  const asked = question.normalize('NFKC')
+  const rest = asked.replace(AMOUNT_ASK, ' ')
+  if (/几\s*(?:场|次|份|篇|个|条)|场次|次数|数量|统计/u.test(rest)) return true
+  if (/(?:咨询|私教|辅导)/u.test(rest)) return rest === asked || /多少/u.test(rest)
+  return /多少/u.test(rest.replace(BARE_ASK, ' '))
+}
+
+/** 答案里真的有数字（“3980 元”“三成”“二十七人”）。单独一个“一”太常见，“第三方”是词，都不算。 */
+export function answerHasNumber(answer: string): boolean {
+  return /\d|[二两三四五六七八九十百千]/u.test(answer.normalize('NFKC').replace(/第三方|十分|千万别/gu, ''))
 }
 
 export function vaultAnswerRetryReason(
@@ -1889,6 +2073,11 @@ export function vaultAnswerRetryReason(
   if (deferred) return 'deferred_answer'
 
   if (!isVaultCountQuestion(question)) return undefined
+  // “季度陪跑多少钱”“入门课是多少”不是在数文件：有数字，或者说明资料里没写，就算答了。
+  if (
+    /多少/u.test(question.normalize('NFKC')) && !isExplicitCountQuestion(question) &&
+    (answerHasNumber(normalized) || /没有?(?:写|提|标|记(?!错)|说明)|未(?:写|提|标|注明|说明)|找不到/u.test(normalized))
+  ) return undefined
   const consultationQuestion = /(?:咨询|私教|辅导|多少\s*场|几\s*场)/.test(
     question.normalize('NFKC'),
   )

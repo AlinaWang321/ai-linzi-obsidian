@@ -1,5 +1,25 @@
 import { openIllustrationRecovery, renderIllustrationDelivery, type IllustrationDelivery } from './illustration-recovery'
-import { pruneVaultRuns, loadVaultRun, saveVaultRun, vaultRunMemory, canResumeVaultRun, recoverableVaultStep, type VaultRunJournal } from './vault-run-journal'
+import { pruneVaultRuns, loadVaultRun, saveVaultRun, clearVaultRun, vaultRunMemory, vaultRunMentions, canResumeVaultRun, recoverableVaultStep, type VaultRunJournal } from './vault-run-journal'
+import {
+  buildSceneFiles,
+  EXCLUDED_CURRENT_NOTE_MESSAGE,
+  findDeniedPathInRequest,
+  findUnreadSceneClaim,
+  normalizeScenePath,
+  resolveSceneRef,
+  resolveSceneRefsInPlanText,
+  sceneFileTitle,
+  distinctSceneTitles,
+  mentionsSceneFile,
+  previousNotePath,
+  relateToLastTurn,
+  sceneForApi,
+  type LastSourcedTurn,
+  type SceneFile,
+  type SceneForApi,
+  type VaultReadAccess,
+} from './scene-files'
+import { formatReadReceipt, READ_RECEIPT_MAX_MORE, ReadLedger, type ReadReceipt } from './read-receipt'
 import { VAULT_WORK_NAMES, runVaultWorkTool, recordWorkRead } from './vault-work-tools'
 /**
  * AI霖子 Obsidian 插件 · 学员内容工作流
@@ -40,6 +60,7 @@ import { prepareWechatArticle } from './article-format'
 import {
   applyNotePatch,
   isNoteEditIntent,
+  withoutNegatedEdits,
   parseNotePatch,
   type ParsedNotePatch,
 } from './note-patch'
@@ -243,6 +264,7 @@ import {
   decideVaultBatchGate,
   detectVaultAgentIntent,
   extractVaultOrganizePlan,
+  completeBareSceneRead,
   extractVaultToolCalls,
   isCloudToolsTurnRequest,
   isVaultBatchTask,
@@ -274,6 +296,15 @@ import {
   storedPendingVaultTask,
   upgradeVaultIntent,
   vaultAutoAnswerRetryReason,
+  answerHasNumber,
+  endsWithFileErrand,
+  isPromisedListOnly,
+  asksUserForContent,
+  admitsMissingContent,
+  isOnlyFileErrand,
+  isBlankAnswer,
+  normalizeVaultMarkers,
+  isExplicitCountQuestion,
   vaultAnswerRetryReason,
   vaultToolCallSignature,
   vaultBatchProgress,
@@ -341,7 +372,9 @@ import {
 import {
   isAllUserContentSourceExplicitlyDenied,
   isCurrentNoteSourceExplicitlyDenied,
+  namesCurrentNote,
   resolveCurrentNoteReference,
+  keepStrongestSources,
   selectLockedConversationSource,
   selectCurrentOpenMarkdownPath,
   shouldSearchVaultBeyondCurrentNote,
@@ -400,7 +433,7 @@ declare const __AI_LINZI_BUILD_VERSION__: string
 export const SKILL_ACTIONS: {
   id: string
   name: string
-  fn: (p: AiLinziPlugin) => Promise<void>
+  fn: (p: AiLinziPlugin, isExcluded?: (path: string) => boolean) => Promise<void>
 }[] = [
   { id: 'topic-radar', name: '选题雷达:结合定位与知识库生成选题', fn: runTopicRadar },
   { id: 'wechat-writer', name: '公众号写作:当前笔记作素材', fn: runWechatWriter },
@@ -580,6 +613,13 @@ interface PluginCapabilities {
   tier?: MembershipTier
   features?: {
     chat?: {
+      /** 由 AI 自己决定读哪篇；没有这项或 available 不为 true 时，一切照旧流程。 */
+      aiReadsFiles?: {
+        available?: boolean
+      }
+      currentNote?: {
+        starterMaxChars?: number
+      }
       authorizedContent?: {
         available?: boolean
         maxFiles?: number
@@ -673,6 +713,10 @@ interface WireMessage {
   illustrationDelivery?: IllustrationDelivery
   /** 本地 Vault 检索来源；只保存在插件本机历史，messagesForApi 会剥离。 */
   vaultSources?: VaultMessageSource[]
+  /** 读到文件的那一轮，用户当时打开的是哪篇；下次发问时不同，就是换了笔记。只存本机。 */
+  openNotePath?: string
+  /** 这条回答真正用了哪些文件；按实际交给 AI 的正文算，只存本机。 */
+  readReceipt?: ReadReceipt
   /** 调用技能的进度状态条（锁定/生成中/完成/失败）；只存本机历史，不发给主对话 API。 */
   localSkillStatus?: boolean
   /** 可恢复的本机技能执行状态；重载后用于把孤儿“生成中”收口为明确失败。 */
@@ -757,11 +801,15 @@ interface VaultMessageSource {
   filename: string
   path: string
   kind?: 'current-note' | 'search' | 'read' | 'batch-read'
+  /** 当时是用户选的附件；去掉附件以后，不当成“另外找到的”再列出来。 */
+  attached?: true
 }
 
 interface LongDocumentTaskState {
   taskId: string
   path: string
+  /** 开始时用户打开的是哪篇；跑完以后再问，才知道他换没换笔记。 */
+  openNotePath: string
   filename: string
   mtime: number
   size: number
@@ -818,6 +866,10 @@ interface SavedConvo {
   messages: WireMessage[]
   /** 批量 Vault 任务的本机断点；只含路径/指纹/状态，不含任何文件正文。 */
   pendingVaultTask?: PendingVaultTask
+  /** 这条对话里用户点了 × 的文件；只存本机路径。 */
+  excludedPaths?: string[]
+  /** 这条消息和它之前的内容不再交给 AI（点 × 的文件前面聊过）。 */
+  historyCutAfterId?: string
 }
 
 interface AiLinziPluginData extends LegacyAiLinziSettings {
@@ -1147,8 +1199,8 @@ class ChatHistoryModal extends Modal {
       entry: ChatHistoryEntry,
       titleOverride: string | null,
     ) => Promise<ChatHistoryEntry>,
-    private readonly onDeleteEntry: (entry: ChatHistoryEntry) => Promise<void>,
-    private readonly onClearAll: () => Promise<void>,
+    private readonly onDeleteEntry: (entry: ChatHistoryEntry) => Promise<boolean>,
+    private readonly onClearAll: () => Promise<boolean>,
   ) {
     super(app)
   }
@@ -1285,7 +1337,10 @@ class ChatHistoryModal extends Modal {
         if (!confirmed) return
         deleteButton.disabled = true
         try {
-          await this.onDeleteEntry(entry)
+          if (!(await this.onDeleteEntry(entry))) {
+            deleteButton.disabled = false
+            return
+          }
           this.entries = this.entries.filter((item) => item.id !== entry.id)
           this.renderHistory()
         } catch (error) {
@@ -1310,7 +1365,10 @@ class ChatHistoryModal extends Modal {
       if (!confirmed) return
       clearButton.disabled = true
       try {
-        await this.onClearAll()
+        if (!(await this.onClearAll())) {
+          clearButton.disabled = false
+          return
+        }
         this.entries = []
         this.renderHistory()
       } catch (error) {
@@ -1428,12 +1486,17 @@ function throwIfAborted(signal?: AbortSignal): void {
   throw error
 }
 
+function batchReadSummary(progress: { completed: number; truncated: number; total: number }): string {
+  const whole = `已完整读取 ${progress.completed - progress.truncated}/${progress.total} 份`
+  return progress.truncated > 0 ? `${whole}，另有 ${progress.truncated} 份太长、只读了前面一部分` : whole
+}
+
 function batchStoppedMessage(task: PendingVaultTask): string {
   const progress = vaultBatchProgress(task)
   if (!progress) return '⏹️ 已停止当前任务。'
   return [
     '⏹️ 已暂停这项批量任务，并保存了本机断点。',
-    `已完整读取 ${progress.completed}/${progress.total} 份，读取中 ${progress.inProgress} 份，失败 ${progress.failed} 份，待翻目录 ${progress.pendingFolders} 个。`,
+    `${batchReadSummary(progress)}，读取中 ${progress.inProgress} 份，失败 ${progress.failed} 份，待翻目录 ${progress.pendingFolders} 个。`,
     '回到本对话说“继续”即可从未完成清单接着处理，不需要重新指定文件夹。',
   ].join('\n\n')
 }
@@ -1651,6 +1714,7 @@ export default class AiLinziPlugin extends Plugin {
       )
       this.registerEvent(
         this.app.vault.on('rename', (file, oldPath) => {
+          void this.renameExcludedPaths(oldPath, file.path)
           if (file instanceof TFile) void this.vaultSearch.handleRename(file, oldPath)
           else {
             void this.vaultSearch.handleDelete(oldPath)
@@ -2728,6 +2792,48 @@ export default class AiLinziPlugin extends Plugin {
     return data
   }
 
+  /** 界面用的同步判断；还没拿到过能力清单时按关闭处理。 */
+  aiReadsFilesCached(): boolean {
+    return this.capabilitiesCache?.data.features?.chat?.aiReadsFiles?.available === true
+  }
+
+  /** 发送用：有旧清单就先用旧的、后台再刷新，不为一个开关让用户多等一次网络。 */
+  async aiReadsFiles(signal?: AbortSignal): Promise<boolean> {
+    if (this.capabilitiesCache) {
+      void this.getCapabilities().catch(() => undefined)
+      return this.aiReadsFilesCached()
+    }
+    try {
+      await this.getCapabilities(false, signal)
+    } catch (error) {
+      if (isAbortError(error)) throw error
+      return false
+    }
+    return this.aiReadsFilesCached()
+  }
+
+  /** 文件或文件夹改名后，已保存对话里的 × 名单跟着改，避免改个名就失效。 */
+  async renameExcludedPaths(oldPath: string, newPath: string): Promise<void> {
+    const moved = (path: string) => renamedPath(path, oldPath, newPath)
+    const tracked = (convo: SavedConvo) => this.aiReadsFilesCached() || Boolean(convo.excludedPaths?.length)
+    if (!this.savedConversations.some((convo) => tracked(convo) && (
+      convo.excludedPaths?.some((path) => moved(path) !== path) ||
+      convo.messages.some((message) => [
+        ...[...(message.vaultSources ?? []), ...(message.readReceipt?.items ?? [])].map((item) => item.path ?? ''),
+        ...(message.readReceipt?.more ?? []),
+        message.openNotePath ?? '',
+      ].some((path) => moved(path) !== path))
+    ))) return
+    await this.enqueueConversationMutation(async () => {
+      for (const convo of this.savedConversations) {
+        if (!tracked(convo)) continue
+        if (convo.excludedPaths) convo.excludedPaths = convo.excludedPaths.map(moved)
+        renameMessageSources(convo.messages, moved)
+      }
+      await this.saveSettings()
+    })
+  }
+
   async hasProAccess(force = false): Promise<boolean> {
     try {
       const data = await this.getCapabilities(force)
@@ -2832,6 +2938,74 @@ export default class AiLinziPlugin extends Plugin {
   }
 }
 
+/** 一轮普通对话里，用户手边的文件和各自能读多少字。 */
+interface SceneTurn {
+  files: SceneFile[]
+  currentExcluded: boolean
+  currentChanged: boolean
+  foundElsewhere: boolean
+  alsoElsewhere: boolean
+  noteMaxChars: number
+  attachmentMaxChars: number
+  attachmentTotalChars: number
+}
+/** 与服务端单份正文上限一致；更长的笔记读前面这部分并如实说明。 */
+const SCENE_NOTE_MAX_CHARS = 300_000
+/** 标签行默认露出的附件数，其余收进“另有 N 份”。 */
+const SCENE_VISIBLE_ATTACHMENTS = 3
+const SKILLS_READING_CURRENT_NOTE = new Set([
+  'wechat-writer', 'illustration', 'xhs-cards', 'distribute',
+])
+
+/** 这份文件是不是在某个 Skill 自己的文件夹里（SKILL.md 本身也算）。 */
+function isInsideSkill(key: string, skillPath: string | undefined): boolean {
+  if (!skillPath) return false
+  const entry = normalizeScenePath(skillPath)
+  const root = entry.split('/').slice(0, -1).join('/')
+  return key === entry || Boolean(root && entry.endsWith('/SKILL.md') && key.startsWith(`${root}/`))
+}
+
+/** 比较时统一写法（同一个字可能有两种编码），避免改名后名单对不上。 */
+function renamedPath(path: string, oldPath: string, newPath: string): string {
+  const from = normalizeScenePath(oldPath)
+  const now = normalizeScenePath(path)
+  if (now === from) return newPath
+  return now.startsWith(`${from}/`)
+    ? `${newPath}/${path.split('/').slice(from.split('/').length).join('/')}`
+    : path
+}
+
+/** 一条读取结果里真正的正文字数，不算路径、分页这些附带信息。 */
+function deliveredTextChars(result: VaultAgentToolResult): number {
+  if (!result.ok) return 0
+  try {
+    const data: unknown = JSON.parse(result.output)
+    return isUnknownRecord(data) && typeof data.text === 'string' ? data.text.length : 0
+  } catch {
+    return result.output.length
+  }
+}
+
+/** 改名后让回答下面的来源和回执跟着走；有改动才返回 true。 */
+function renameMessageSources(messages: WireMessage[], moved: (path: string) => string): boolean {
+  let changed = false
+  for (const message of messages) {
+    for (const item of [...(message.vaultSources ?? []), ...(message.readReceipt?.items ?? [])]) {
+      if (!item.path) continue
+      const next = moved(item.path)
+      if (next === item.path) continue
+      item.path = next
+      changed = true
+    }
+    if (message.readReceipt?.more) message.readReceipt.more = message.readReceipt.more.map(moved)
+    if (message.openNotePath && moved(message.openNotePath) !== message.openNotePath) {
+      message.openNotePath = moved(message.openNotePath)
+      changed = true
+    }
+  }
+  return changed
+}
+
 // ── 对话面板 ──────────────────────────────────────────
 
 class ChatView extends ItemView {
@@ -2858,6 +3032,26 @@ class ChatView extends ItemView {
     text: string
   }> = []
   private authorizedContentChars = 0
+  /**
+   * 用户点了 × 的文件。值表示点掉之后它是否已经不在任何标签页里：只有“关掉后
+   * 重新打开”或“重新单独勾选”才恢复，切换标签页不会让它悄悄回来。
+   */
+  private excludedPaths = new Map<string, { closedSince: boolean }>()
+  private historyCutAfterId: string | undefined
+  /** “处理当前笔记”按钮点击瞬间锁定的那一篇。 */
+  private starterNotePath = ''
+  /** 本次打开期间已经随消息发出过的电脑表格；点 × 时据此判断要不要断开旧对话。 */
+  private sentUploadIds = new Set<string>()
+  private activeTurnLedger: ReadLedger | null = null
+  /** 正在生成的这一轮用到的手边文件和图片；点掉其中任何一份就停下这一轮。 */
+  private activeTurnPaths = new Set<string>()
+  private activeTurnImages: LocalImageReference[] = []
+  /** 正在生成的这一轮完全收尾（含写回本机记录）后才完成。 */
+  private turnSettled: Promise<void> = Promise.resolve()
+  /** 点 × 断开旧对话后的第一轮：不带跨对话记忆，免得刚断开的内容从记忆里绕回来。 */
+  private turnSkipsMemories = false
+  private sceneTagsSignature = ''
+  private sceneTagsExpanded = false
   /** 长文原文与分段只驻留在当前 Obsidian 进程内，不写 data.json 或会话历史。 */
   private longDocumentPath = ''
   private longDocumentChars = 0
@@ -2981,17 +3175,7 @@ class ChatView extends ItemView {
     }
     // 顺序为「新对话 → 历史 → 设置」:新对话是最高频动作放最左,设置最低频放最右,
     // 避免高频键与「设置」相邻造成误击(交接文档 §6 P0-A 只规定了这三个入口,未定顺序)。
-    addTopBtn('plus', '新对话', () => {
-      void this.persistNow() // 旧对话先落盘
-      this.activeImageMessageId = ''
-      this.clearAuthorizedContent()
-      if (this.mode === 'interview') this.exitInterviewMode()
-      else {
-        this.resetConversationIdentity()
-        this.renderMessages()
-        this.app.workspace.requestSaveLayout()
-      }
-    })
+    addTopBtn('plus', '新对话', () => void this.startNewConversation())
     addTopBtn('copy-plus', '并行对话', () => {
       void this.plugin.activateNewChatView()
     })
@@ -3020,7 +3204,9 @@ class ChatView extends ItemView {
     const saveBtn = ivBtns.createEl('button', { text: '存为笔记' })
     saveBtn.onclick = () => void this.saveLastReplyAsNote()
     const exitBtn = ivBtns.createEl('button', { text: '结束访谈' })
-    exitBtn.onclick = () => this.exitInterviewMode()
+    exitBtn.onclick = () => void this.settleBeforeSwitch().then((ready) => {
+      if (ready) this.exitInterviewMode()
+    })
 
     this.listEl = root.createDiv({ cls: 'ai-linzi-messages' })
 
@@ -3053,6 +3239,23 @@ class ChatView extends ItemView {
       }
     })
     this.registerAttachmentDropAndPaste(footer)
+    // 把输入框清空＝不再处理刚才锁定的那一篇。
+    this.inputEl.addEventListener('input', () => {
+      if (!this.starterNotePath || this.inputEl.value.trim()) return
+      this.starterNotePath = ''
+      this.refreshAuthorizedContentUi()
+    })
+    const refreshTags = () => {
+      this.restoreReopenedFiles()
+      this.refreshAuthorizedContentUi()
+    }
+    this.registerEvent(this.app.workspace.on('file-open', refreshTags))
+    this.registerEvent(this.app.workspace.on('layout-change', refreshTags))
+    this.registerEvent(this.app.vault.on('delete', refreshTags))
+    this.registerEvent(this.app.vault.on('rename', (file, oldPath) => {
+      this.followRenamedFile(oldPath, file.path)
+      refreshTags()
+    }))
 
     // 控制条:两个菜单入口在左,附件与发送在右。五个常驻按钮收进两个菜单,
     // 菜单项保留完整中文名称,不出现没有说明的图标。
@@ -3138,6 +3341,36 @@ class ChatView extends ItemView {
     new Notice('已停止后续处理。已经发出的这一轮可能已产生少量积分。', 6000)
   }
 
+  private trackTurn(): () => void {
+    let settled: () => void = () => undefined
+    this.turnSettled = new Promise((resolve) => { settled = resolve })
+    return settled
+  }
+
+  /** 换对话前先停下正在生成的这一轮，等它写回原对话；否则它的内容会落进新对话里。 */
+  private async settleBeforeSwitch(): Promise<boolean> {
+    if (!this.sending) return true
+    this.stopCurrentTurn()
+    await Promise.race([this.turnSettled, new Promise((resolve) => window.setTimeout(resolve, 5_000))])
+    if (!this.sending) return true
+    new Notice('上一条还没停下来，请过几秒再切换对话。', 5000)
+    return false
+  }
+
+  private async startNewConversation(): Promise<void> {
+    if (!(await this.settleBeforeSwitch())) return
+    this.restoreEpoch += 1 // 还没读完的旧对话不再覆盖新对话
+    void this.persistNow() // 旧对话先落盘
+    this.activeImageMessageId = ''
+    this.clearAuthorizedContent()
+    if (this.mode === 'interview') this.exitInterviewMode()
+    else {
+      this.resetConversationIdentity()
+      this.renderMessages()
+      this.app.workspace.requestSaveLayout()
+    }
+  }
+
   private setSendingUi(active: boolean): void {
     this.sendBtn.empty()
     setIcon(this.sendBtn, active ? 'square' : 'arrow-up')
@@ -3179,6 +3412,7 @@ class ChatView extends ItemView {
     } catch {
       return // 网络抖动不该把标语擦成空白
     }
+    this.refreshAuthorizedContentUi()
     if (!this.brandSubEl) return // 面板可能已经关掉
     const studentNo = caps.studentNo?.trim()
     if (typeof caps.balance !== 'number' && !studentNo) return
@@ -3294,9 +3528,20 @@ class ChatView extends ItemView {
         item
           .setTitle(c.name)
           .setIcon('sparkles')
-          .onClick(() => void c.fn(this.plugin)),
+          .onClick(() => {
+            if (!this.skillBlockedByExclusion(c.id)) void c.fn(this.plugin, this.vaultAccess.isDenied)
+          }),
       )
     }
+  }
+
+  /** 从对话面板启动、会直接拿当前笔记正文的官方技能；当前篇点过 × 就不启动。 */
+  private skillBlockedByExclusion(actionId: string): boolean {
+    if (!SKILLS_READING_CURRENT_NOTE.has(actionId)) return false
+    const current = this.plugin.rememberCurrentMarkdownFile()?.path
+    if (!current || !this.isExcluded(current)) return false
+    new Notice(EXCLUDED_CURRENT_NOTE_MESSAGE, 7000)
+    return true
   }
 
   /** 「技能」菜单:官方技能 + 我的 Skills + 创建 Skill。菜单项保留完整名称。 */
@@ -3425,10 +3670,15 @@ class ChatView extends ItemView {
     this.messages = []
     this.sessionId = normalizePluginSessionId(sessionId)
     this.pendingVaultTask = null
+    this.restoreExclusions([], undefined)
     this.applyActiveConversationTitleState(undefined)
   }
 
   private async applyChatViewState(state: ChatViewState): Promise<void> {
+    if (this.sending && (state.startFresh || state.sessionId)) {
+      if (!state.startFresh && normalizePluginSessionId(state.sessionId ?? '') === this.sessionId) return
+      if (!(await this.settleBeforeSwitch())) return
+    }
     const epoch = ++this.restoreEpoch
     if (state.startFresh) {
       this.activeImageMessageId = ''
@@ -3495,6 +3745,8 @@ class ChatView extends ItemView {
       updatedAt: Date.now(),
       messages: this.messages,
       pendingVaultTask: this.pendingVaultTask ?? undefined,
+      ...(this.excludedPaths.size > 0 ? { excludedPaths: [...this.excludedPaths.keys()] } : {}),
+      ...(this.historyCutAfterId ? { historyCutAfterId: this.historyCutAfterId } : {}),
     })
   }
 
@@ -3560,7 +3812,9 @@ class ChatView extends ItemView {
             (message.vaultSources?.length ?? 0) > 0,
         ),
       )
-      const localHasPendingVaultTask = Boolean(storedPendingVaultTask(local?.pendingVaultTask))
+      // × 名单只存在本机；有名单的对话始终用本机这份，不能被云端副本把旧内容带回来。
+      const localHasPendingVaultTask = Boolean(storedPendingVaultTask(local?.pendingVaultTask)) ||
+        Boolean(local?.historyCutAfterId) || (local?.excludedPaths?.length ?? 0) > 0
       if (
         cloud?.messages.length &&
         (!local || (!localHasRichCards && !localHasPendingVaultTask && cloud.updatedAt > local.updatedAt))
@@ -3580,7 +3834,8 @@ class ChatView extends ItemView {
 
   private async restoreLatest(epoch = ++this.restoreEpoch): Promise<void> {
     if (this.messages.length > 0) return
-    let [latestLocal] = await this.plugin.loadConvos()
+    const locals = await this.plugin.loadConvos()
+    let [latestLocal] = locals
     try {
       const [latestCloudSummary] = await this.plugin.loadCloudSessions()
       const cloudTime = latestCloudSummary ? Date.parse(latestCloudSummary.lastActivity) : 0
@@ -3597,7 +3852,8 @@ class ChatView extends ItemView {
       const localHasArticleVideoReview = Boolean(
         latestLocal?.messages.some((message) => message.articleVideoReview),
       )
-      const localHasPendingVaultTask = Boolean(storedPendingVaultTask(latestLocal?.pendingVaultTask))
+      const localHasPendingVaultTask = Boolean(storedPendingVaultTask(latestLocal?.pendingVaultTask)) ||
+        Boolean(latestLocal?.historyCutAfterId) || (latestLocal?.excludedPaths?.length ?? 0) > 0
       const latestCloudTitleState = latestCloudSummary
         ? cloudConversationTitleState(latestCloudSummary)
         : undefined
@@ -3632,6 +3888,13 @@ class ChatView extends ItemView {
           (cloudTime > latestLocal.updatedAt && !preserveRicherLocalCopy)
         )
       ) {
+        const cloudId = normalizePluginSessionId(latestCloudSummary.sessionId)
+        const localTwin = locals.find((convo) => normalizePluginSessionId(convo.id) === cloudId)
+        if (localTwin && (localTwin.historyCutAfterId || localTwin.excludedPaths?.length)) {
+          // 这条对话在本机点过 ×，名单只有本机有，不能直接换成云端那份。
+          await this.restoreConversation(cloudId, epoch)
+          return
+        }
         const cloud = await this.plugin.loadCloudConvo(latestCloudSummary.sessionId, mergedTitleState)
         if (epoch === this.restoreEpoch && cloud?.messages.length) {
           this.loadConvo(cloud)
@@ -3645,6 +3908,7 @@ class ChatView extends ItemView {
   }
 
   private loadConvo(c: SavedConvo): void {
+    this.restoreEpoch += 1
     this.clearAuthorizedContent()
     let repairedInterruptedStatus = false
     this.messages = c.messages.map((message) => {
@@ -3701,11 +3965,13 @@ class ChatView extends ItemView {
     })
     this.sessionId = normalizePluginSessionId(c.id)
     this.pendingVaultTask = storedPendingVaultTask(c.pendingVaultTask)
+    this.restoreExclusions(c.excludedPaths ?? [], c.historyCutAfterId)
+    this.dropPendingTaskIfExcluded()
     if (this.pendingVaultTask?.batch?.status === 'paused') {
       const progress = vaultBatchProgress(this.pendingVaultTask)
       new Notice(
         progress
-          ? `这条对话有一项可续跑批量任务：已完成 ${progress.completed}/${progress.total} 份。直接说“继续”即可。`
+          ? `这条对话有一项可续跑批量任务：${batchReadSummary(progress).replace('已完整读取', '已完成')}。直接说“继续”即可。`
           : '这条对话有一项可续跑批量任务。直接说“继续”即可。',
         6000,
       )
@@ -3808,6 +4074,9 @@ class ChatView extends ItemView {
           new Notice('这条对话已在另一个 AI霖子标签页打开，已为你切换过去。', 5000)
           return
         }
+        // 就是正在看的这条：不重新载入，免得打断正在生成的回答。
+        if (this.sending && normalizePluginSessionId(item.id) === this.sessionId) return
+        if (!(await this.settleBeforeSwitch())) return
         if (item.convo?.messages.length) {
           this.loadConvo(item.convo)
           return
@@ -3874,9 +4143,11 @@ class ChatView extends ItemView {
         }
       },
       async (item) => {
+        if (item.id === this.sessionId && !(await this.settleBeforeSwitch())) return false
         await this.plugin.deleteCloudConvo(item.id)
         await this.plugin.deleteConvo(item.id)
         if (item.id === this.sessionId) {
+          this.clearAuthorizedContent() // 附件跟着这条对话一起走，不带进下一条
           if (this.mode === 'interview') this.exitInterviewMode()
           else {
             this.resetConversationIdentity()
@@ -3884,23 +4155,341 @@ class ChatView extends ItemView {
           }
         }
         new Notice('已删除这条插件对话；其他插件、网页版和微信端对话未受影响')
+        return true
       },
       async () => {
+        if (!(await this.settleBeforeSwitch())) return false
         await Promise.all([this.plugin.deleteAllCloudConvos(), this.plugin.deleteAllConvos()])
+        this.clearAuthorizedContent()
         if (this.mode === 'interview') this.exitInterviewMode()
         else {
           this.resetConversationIdentity()
           this.renderMessages()
         }
         new Notice('插件产生的云端及本机历史已清空；网页版和微信端对话未受影响')
+        return true
       },
     ).open()
   }
 
+  /** 传给所有本机读取的总闸；读的是实时名单，发送途中点 × 也立即生效。 */
+  private readonly vaultAccess: VaultReadAccess = {
+    isDenied: (path) => this.isExcluded(path),
+    deniedUnder: (folder) => {
+      const root = normalizeScenePath(folder)
+      return [...this.excludedPaths.keys()].find((path) => path.startsWith(`${root}/`))
+    },
+    limitNotes: () => this.plugin.aiReadsFilesCached(),
+  }
+
+  private isExcluded(path: string): boolean {
+    return this.excludedPaths.size > 0 && this.excludedPaths.has(normalizeScenePath(path))
+  }
+
+  private restoreExclusions(paths: string[], cutAfterId: string | undefined): void {
+    this.excludedPaths = new Map(
+      paths
+        .filter((path): path is string => typeof path === 'string' && Boolean(path))
+        .map((path) => [normalizeScenePath(path), { closedSince: false }]),
+    )
+    this.historyCutAfterId = typeof cutAfterId === 'string' && cutAfterId ? cutAfterId : undefined
+    this.starterNotePath = ''
+    this.sceneTagsExpanded = false
+    this.sentUploadIds.clear()
+    this.refreshAuthorizedContentUi()
+  }
+
+  /** 从第几条消息开始可以交给 AI。 */
+  private historyCutIndex(): number {
+    if (!this.historyCutAfterId) return 0
+    const index = this.messages.findIndex((message) => message.id === this.historyCutAfterId)
+    // 断点找不到时宁可只带最后一条，也不把已经断开的旧内容带回去。
+    return index >= 0 ? index + 1 : Math.max(0, this.messages.length - 1)
+  }
+
+  /** 断开旧对话后还没有正常回答过：这一轮不带跨对话记忆，免得刚断开的内容绕回来。 */
+  private isFirstTurnAfterCut(): boolean {
+    return Boolean(this.historyCutAfterId) &&
+      !this.messages.slice(this.historyCutIndex()).some((message) =>
+        message.role === 'assistant' && message.readReceipt && !message.readReceipt.hidden)
+  }
+
+  private openVaultPaths(): Set<string> {
+    const open = new Set<string>()
+    this.app.workspace.iterateAllLeaves((leaf) => {
+      // 未激活的标签页可能还没加载视图，路径只在 viewState 里。
+      const file = leaf.getViewState().state?.file
+      if (typeof file === 'string' && file) open.add(normalizeScenePath(file))
+    })
+    return open
+  }
+
+  /** 当前这条对话里的 × 名单、附件和锁定的笔记跟着文件改名走。 */
+  private followRenamedFile(oldPath: string, newPath: string): void {
+    const moved = (path: string) => renamedPath(path, oldPath, newPath)
+    this.excludedPaths = new Map(
+      [...this.excludedPaths].map(([path, state]) => [normalizeScenePath(moved(path)), state]),
+    )
+    this.authorizedContentPaths = this.authorizedContentPaths.map(moved)
+    if (this.starterNotePath) this.starterNotePath = moved(this.starterNotePath)
+    this.activeTurnPaths = new Set([...this.activeTurnPaths].map((path) => normalizeScenePath(moved(path))))
+    this.activeTurnLedger?.rename(moved)
+    if (this.plugin.aiReadsFilesCached() || this.excludedPaths.size > 0) {
+      renameMessageSources(this.messages, moved)
+    }
+  }
+
+  /** 点掉的文件关掉后又被重新打开，视为用户要重新用它。 */
+  private restoreReopenedFiles(): void {
+    if (this.excludedPaths.size === 0 || !this.app.workspace.layoutReady) return
+    const open = this.openVaultPaths()
+    let restored = false
+    for (const [path, state] of [...this.excludedPaths]) {
+      if (!open.has(path)) state.closedSince = true
+      else if (state.closedSince) {
+        this.excludedPaths.delete(path)
+        restored = true
+      }
+    }
+    if (restored) void this.persistNow()
+  }
+
+  /**
+   * 亲手单独勾选（或拖进来）＝恢复；只是加了整个文件夹，不会把点掉的那份顺带带回来。
+   */
+  private applySelectionToExclusions(paths: string[], pickedPaths: string[]): string[] {
+    const picked = new Set(pickedPaths)
+    const kept: string[] = []
+    let skipped = 0
+    for (const path of paths) {
+      if (!this.isExcluded(path)) kept.push(path)
+      else if (!picked.has(path)) skipped += 1
+      else {
+        this.excludedPaths.delete(normalizeScenePath(path))
+        kept.push(path)
+      }
+    }
+    if (skipped > 0) {
+      new Notice(`文件夹里有 ${skipped} 份你点过 × 的文件，这次没有带上。要恢复，请单独勾选它。`, 7000)
+    }
+    return kept
+  }
+
+  /** 这份文件的内容或名字有没有进过还会交给 AI 的对话；没有回执的旧消息查不清，按进过处理。 */
+  private conversationUsed(key: string): boolean {
+    const name = key.split('/').at(-1) ?? key
+    const longerNames = sceneFileTitle(key).length >= 3 ? [] : this.app.vault.getFiles()
+      .map((file) => file.name.normalize('NFC')).filter((other) => other !== name && other.endsWith(name))
+    const sameTitle = [this.starterNotePath, this.plugin.rememberCurrentMarkdownFile()?.path, this.previousNotePath(), ...this.authorizedContentPaths]
+      .filter((path): path is string => Boolean(path) && normalizeScenePath(path as string) !== key && sceneFileTitle(path as string) === sceneFileTitle(key))
+    return this.messages.slice(this.historyCutIndex()).some((message) => {
+      if (message.parts.some((part) => mentionsSceneFile(part.text, key, { longerNames, sameTitle }))) return true
+      // 技能会读自己文件夹里的参考文件，这些读取不在回执里。
+      if ([message.localSkillPath, message.skillUpdatePendingPath, message.skillUpdateOffer?.prepared.entryPath]
+        .some((path) => isInsideSkill(key, path))) return true
+      if (
+        message.role !== 'assistant' || message.localSkillStatus || message.localSkillChoice ||
+        message.articleVideoReview || message.illustrationDelivery
+      ) return false
+      if (!message.readReceipt) return true
+      const more = message.readReceipt.more ?? []
+      if (more.length >= READ_RECEIPT_MAX_MORE) return true // 多到记不全，按用过处理
+      if (more.some((path) => normalizeScenePath(path) === key)) return true
+      return message.readReceipt.items.some((item) => item.path && normalizeScenePath(item.path) === key) ||
+        (message.vaultSources ?? []).some((source) => normalizeScenePath(source.path) === key)
+    })
+  }
+
+  /** 停止、报错这类本机提示不显示回执，但要记下停之前真的读过什么。 */
+  private noticeReceipt(ledger?: ReadLedger): ReadReceipt | undefined {
+    return this.plugin.aiReadsFilesCached()
+      ? { items: [], ...ledger?.toReceipt(), hidden: true }
+      : undefined
+  }
+
+  private pathsReadInConversation(): string[] {
+    return this.messages.slice(this.historyCutIndex()).flatMap((message) =>
+      (message.readReceipt?.hidden ? [] : message.readReceipt?.items ?? [])
+        .filter((item) => item.path && (item.kind === 'read' || item.kind === 'inline'))
+        .map((item) => normalizeScenePath(item.path as string)))
+  }
+
+  /** 从这里起，之前的问答、待续任务和引擎续接都不再使用；屏幕上的记录保留。 */
+  private cutHistory(title: string): void {
+    const last = this.messages.at(-1)
+    if (!last) return
+    this.historyCutAfterId = last.id
+    for (const message of this.messages) {
+      if (message.vaultQuestion && !message.vaultQuestion.answeredAt) {
+        message.vaultQuestion = { ...message.vaultQuestion, answeredAt: Date.now() }
+      }
+    }
+    new Notice(`已不让 AI 看《${title}》。前面聊过它，接下来 AI 也不再看上面的对话；聊天记录还在。`, 8000)
+  }
+
+  private async excludeSceneFile(path: string): Promise<void> {
+    const key = normalizeScenePath(path)
+    if (!key) return
+    const session = this.sessionId
+    const used = this.conversationUsed(key) ||
+      (this.sending && this.activeTurnLedger?.contentPaths().has(key) === true)
+    // 这一轮已经带着它的标题、可能正在读它：停下整轮，比追着每一步去拦可靠。
+    const stopping = this.sending && (used || this.activeTurnPaths.has(key))
+    this.excludedPaths.set(key, { closedSince: !this.openVaultPaths().has(key) })
+    this.authorizedContentPaths = this.authorizedContentPaths.filter((item) => normalizeScenePath(item) !== key)
+    if (normalizeScenePath(this.starterNotePath) === key) this.starterNotePath = ''
+    if (normalizeScenePath(this.longDocumentPath) === key) {
+      this.longDocumentPath = ''
+      this.longDocumentChars = 0
+      this.longDocumentTask = null
+    }
+    if (stopping) this.stopCurrentTurn()
+    if (used) this.cutHistory(sceneFileTitle(path))
+    this.refreshAuthorizedContentUi()
+    if (stopping) await this.turnSettled
+    await this.dropTasksUsingExcludedFiles(session, used, [key])
+    if (this.sessionId !== session) return
+    if (!this.sending) this.renderMessages()
+    await this.persistNow()
+  }
+
+  /** 待续的批量任务里带着点掉的文件就不再续；`force` 表示不用核对、直接作废。 */
+  private dropPendingTaskIfExcluded(force = false): void {
+    const task = this.pendingVaultTask
+    if (!task) return
+    const stored = JSON.stringify(task)
+    if (force || [...this.excludedPaths.keys()].some((path) => stored.includes(JSON.stringify(path).slice(1, -1)))) {
+      this.vaultBatchToolResults.delete(task.id)
+      this.pendingVaultTask = null
+    }
+  }
+
+  /** 等待期间用户可能已经换了对话，所以断点始终按传进来的那条对话清。 */
+  private async dropTasksUsingExcludedFiles(session: string, force: boolean, denied: string[]): Promise<void> {
+    if (this.sessionId === session) this.dropPendingTaskIfExcluded(force)
+    try {
+      const journal = await loadVaultRun(this.app, session)
+      if (journal && (force || vaultRunMentions(journal, (path) => denied.includes(normalizeScenePath(path))))) {
+        await clearVaultRun(this.app, session)
+      }
+    } catch {
+      // 断点读不出来时，下一轮开始前还会再查一次，不影响这次点 ×。
+    }
+  }
+
+  private removeUploadedSpreadsheet(id: string): void {
+    const item = this.uploadedSpreadsheetAttachments.find((attachment) => attachment.id === id)
+    if (!item) return
+    this.uploadedSpreadsheetAttachments = this.uploadedSpreadsheetAttachments.filter((attachment) => attachment.id !== id)
+    if (this.sentUploadIds.has(id)) {
+      if (this.sending) this.stopCurrentTurn()
+      this.cutHistory(sceneFileTitle(item.filename))
+      void this.dropTasksUsingExcludedFiles(this.sessionId, true, []).then(() => this.persistNow())
+      if (!this.sending) this.renderMessages()
+    }
+    this.refreshAuthorizedContentUi()
+  }
+
+  /** 任何正文出门前的最后一次检查。正常情况下前面几道闸已经拦住，这里不会触发。 */
+  private assertNothingExcluded(body: unknown): void {
+    if (this.excludedPaths.size === 0 || !isUnknownRecord(body)) return
+    if (findDeniedPathInRequest(body, this.vaultAccess.isDenied)) {
+      throw new Error('这一轮里带到了你点过 × 的文件，已经拦下，没有发送。请重新发送这条消息。')
+    }
+  }
+
+  /** 手边文件清单放在请求最外层；流式和一次性请求共用，避免两处写法不一致。 */
+  private withSceneFields(body: Record<string, unknown>): Record<string, unknown> {
+    const { scene, ...vaultAgent } = isUnknownRecord(body.vaultAgent) ? body.vaultAgent : {}
+    return {
+      ...body,
+      ...(scene ? { scene, vaultAgent } : {}),
+      ...(this.turnSkipsMemories ? { skipMemories: true } : {}),
+    }
+  }
+
+  private async postChat(init: { method: string; signal?: AbortSignal; body: Record<string, unknown> }) {
+    this.assertNothingExcluded(init.body)
+    this.activeTurnLedger?.addRequest(init.body)
+    return this.plugin.api('/api/plugin/v1/chat', { ...init, body: this.withSceneFields(init.body) })
+  }
+
+  private async buildSceneTurn(atSend: {
+    currentPath?: string
+    attachmentPaths: string[]
+    previousPath?: string
+    lastSourced?: LastSourcedTurn
+  }): Promise<SceneTurn> {
+    const exists = (path: string) => this.app.vault.getAbstractFileByPath(path) instanceof TFile
+    const missing = atSend.attachmentPaths.filter((path) => !exists(path))
+    if (missing.length > 0) {
+      new Notice(`附件${missing.slice(0, 3).map((path) => `《${sceneFileTitle(path)}》`).join('')}已经移动或删除，这次没有带上。`, 7000)
+      this.authorizedContentPaths = this.authorizedContentPaths.filter((path) => !missing.includes(path))
+      this.refreshAuthorizedContentUi()
+    }
+    const capabilities = await this.plugin.getCapabilities()
+    const pro = capabilities.tier === 'pro' || capabilities.tier === 'business'
+    if (atSend.attachmentPaths.length > 0 && !pro) {
+      this.clearAuthorizedContent()
+      throw new Error('多笔记与文件夹授权是 Pro 及以上会员功能')
+    }
+    const limits = this.authorizedContentLimits(capabilities)
+    const { foundPaths, ...sinceLastTurn } = relateToLastTurn(atSend)
+    return {
+      files: buildSceneFiles({
+        currentPath: atSend.currentPath && exists(atSend.currentPath) ? atSend.currentPath : undefined,
+        attachmentPaths: atSend.attachmentPaths.filter(exists),
+        previousPath: atSend.previousPath && exists(atSend.previousPath) ? atSend.previousPath : undefined,
+        foundPaths: foundPaths.filter(exists),
+        isDenied: this.vaultAccess.isDenied,
+      }),
+      currentExcluded: Boolean(atSend.currentPath && this.isExcluded(atSend.currentPath)),
+      ...sinceLastTurn,
+      noteMaxChars: pro ? SCENE_NOTE_MAX_CHARS : capabilities.features?.chat?.currentNote?.starterMaxChars ?? 20_000,
+      attachmentMaxChars: limits.maxPerFileChars,
+      attachmentTotalChars: limits.maxTotalChars,
+    }
+  }
+
+  /** “处理当前笔记”按钮：点下去就锁定这一篇，之后切换标签页也不会换。 */
+  private lockStarterNote(): void {
+    if (!this.plugin.aiReadsFilesCached()) return
+    const file = this.plugin.rememberCurrentMarkdownFile()
+    if (!file) return
+    if (this.isExcluded(file.path)) {
+      new Notice(EXCLUDED_CURRENT_NOTE_MESSAGE, 7000)
+      return
+    }
+    this.starterNotePath = file.path
+    this.refreshAuthorizedContentUi()
+  }
+
+  /** 最近一次查资料的那一轮；只看了搜索片段、没打开全文也算。用户点 × 之前的不算。 */
+  private lastSourcedTurn(): LastSourcedTurn | undefined {
+    const recent = this.messages.slice(Math.max(this.historyCutIndex(), this.messages.length - 6))
+    const message = recent.reverse().find((item) => item.vaultSources?.length)
+    return message && { openNotePath: message.openNotePath, sources: message.vaultSources ?? [] }
+  }
+
+  /** 材料标签和清单里的“上一篇”：刚才聊过、现在没打开的那篇。最多往前看 20 条。 */
+  private previousNotePath(): string | undefined {
+    const recent = this.messages.slice(Math.max(this.historyCutIndex(), this.messages.length - 20))
+    const path = previousNotePath(
+      recent.map((message) => ({ sources: message.vaultSources })),
+      this.plugin.rememberCurrentMarkdownFile()?.path,
+    )
+    return path && !this.isExcluded(path) ? path : undefined
+  }
+
   private recentCurrentNotePath(): string | undefined {
-    for (let index = this.messages.length - 1; index >= Math.max(0, this.messages.length - 6); index--) {
-      const path = selectLockedConversationSource(this.messages[index].vaultSources ?? [])
-      if (path) return path
+    const cut = this.historyCutIndex()
+    for (let index = this.messages.length - 1; index >= Math.max(cut, this.messages.length - 6); index--) {
+      const sources = this.messages[index].vaultSources ?? []
+      const path = selectLockedConversationSource(sources)
+      if (!path) continue
+      // 最近读的是附件：还选着时本来就在清单里，清除以后不该再回来；也不能退回更早聊的那一位。
+      const attached = sources.some((source) => source.path === path && source.attached)
+      return attached || this.isExcluded(path) ? undefined : path
     }
     return undefined
   }
@@ -3920,6 +4509,7 @@ class ChatView extends ItemView {
         : undefined
       : this.plugin.rememberCurrentMarkdownFile()
     if (!file) return undefined
+    if (this.isExcluded(file.path)) throw new Error(EXCLUDED_CURRENT_NOTE_MESSAGE)
     const text = await this.app.vault.cachedRead(file)
     if (!text.trim()) return undefined
     return { filename: file.name, text, path: file.path }
@@ -3967,10 +4557,15 @@ class ChatView extends ItemView {
       this.longDocumentPath ? [this.longDocumentPath] : this.authorizedContentPaths,
       this.authorizedContentLimits(capabilities),
       this.longDocumentPath ? [] : this.authorizedContentFolderPaths,
+      this.vaultAccess.isDenied,
     )
     modal.open()
     const selection = await modal.result
     if (!selection) return
+    if (
+      selection.mode === 'long-document' &&
+      this.applySelectionToExclusions([selection.path], selection.picked ? [selection.path] : []).length === 0
+    ) return
     this.longDocumentTask = null
     if (selection.mode === 'long-document') {
       if (this.chatImageAttachments.length > 0) {
@@ -3987,7 +4582,7 @@ class ChatView extends ItemView {
     } else {
       this.longDocumentPath = ''
       this.longDocumentChars = 0
-      this.authorizedContentPaths = selection.paths
+      this.authorizedContentPaths = this.applySelectionToExclusions(selection.paths, selection.pickedPaths)
       this.authorizedContentFolderPaths = selection.folderPaths
       this.authorizedContentChars =
         selection.totalChars +
@@ -4270,7 +4865,10 @@ class ChatView extends ItemView {
       .filter(Boolean)
       .filter((path) => !this.authorizedContentPaths.includes(path))
     if (documentPaths.length > 0) {
-      this.authorizedContentPaths = [...this.authorizedContentPaths, ...documentPaths]
+      this.authorizedContentPaths = [
+        ...this.authorizedContentPaths,
+        ...this.applySelectionToExclusions(documentPaths, documentPaths),
+      ]
       added += documentPaths.length
     }
     let addedComputerSpreadsheets = 0
@@ -4371,6 +4969,11 @@ class ChatView extends ItemView {
           ? `已添加 ${attachmentCount} 个附件，点击更换`
           : '添加文件或图片（Pro）'
     this.authorizedContentBtn.toggleClass('is-active', attachmentCount > 0)
+    if (!isLongDocument && this.mode !== 'interview' && this.plugin.aiReadsFilesCached()) {
+      this.renderSceneTags()
+      return
+    }
+    this.sceneTagsSignature = ''
     this.authorizedContentStatusEl.empty()
     this.authorizedContentStatusEl.toggle(attachmentCount > 0)
     if (attachmentCount === 0) return
@@ -4413,8 +5016,103 @@ class ChatView extends ItemView {
     clearBtn.onclick = () => this.clearAuthorizedContent()
   }
 
+  /** 输入框上方：AI 现在可以看哪几份。点 × 后由本机拦住，AI 读不到。 */
+  private renderSceneTags(): void {
+    interface SceneTag { label: string; title: string; path?: string; tooltip: string; hint?: string; remove: () => void }
+    const tags: SceneTag[] = []
+    const seen = new Set<string>()
+    const addFile = (label: string, path: string | undefined) => {
+      if (!path) return
+      const key = normalizeScenePath(path)
+      if (seen.has(key) || this.isExcluded(path)) return
+      seen.add(key)
+      tags.push({
+        label,
+        title: sceneFileTitle(path),
+        path,
+        tooltip: path,
+        hint: this.conversationUsed(key) ? '不让 AI 看这份。前面聊过它，点了以后上面的对话 AI 也不再看' : undefined,
+        remove: () => void this.excludeSceneFile(path),
+      })
+    }
+    const starter = this.starterNotePath
+    if (starter) addFile('要处理', starter)
+    else addFile('当前', this.plugin.rememberCurrentMarkdownFile()?.path)
+    const attachmentStart = tags.length
+    for (const path of this.authorizedContentPaths) addFile('附件', path)
+    for (const item of this.uploadedSpreadsheetAttachments) {
+      tags.push({
+        label: '附件',
+        title: sceneFileTitle(item.filename),
+        tooltip: `${item.filename}（来自电脑，只在本机解析）`,
+        remove: () => this.removeUploadedSpreadsheet(item.id),
+      })
+    }
+    for (const image of this.chatImageAttachments) {
+      tags.push({
+        label: '图片',
+        title: sceneFileTitle(image.name),
+        tooltip: image.name,
+        remove: () => {
+          this.chatImageAttachments = this.chatImageAttachments.filter((item) => item !== image)
+          if (this.sending && this.activeTurnImages.includes(image)) this.stopCurrentTurn()
+          this.refreshAuthorizedContentUi()
+        },
+      })
+    }
+    const attachmentCount = tags.length - attachmentStart
+    if (!starter) addFile('上一篇', this.previousNotePath())
+    const titles = distinctSceneTitles(tags.flatMap((tag) => (tag.path ? [tag.path] : [])))
+    for (const tag of tags) if (tag.path) tag.title = titles.get(normalizeScenePath(tag.path)) ?? tag.title
+    // 标签没变就不重画，免得切换标签页或生成过程中闪动、点击落空。
+    const signature = JSON.stringify([tags.map((tag) => [tag.label, tag.title, tag.tooltip, tag.hint]), this.sceneTagsExpanded])
+    if (signature === this.sceneTagsSignature) return
+    this.sceneTagsSignature = signature
+    const host = this.authorizedContentStatusEl
+    host.empty()
+    host.toggle(tags.length > 0)
+    if (tags.length === 0) return
+    const list = host.createDiv({ cls: 'ai-linzi-scene-tags' })
+    const collapsed = !this.sceneTagsExpanded && attachmentCount > SCENE_VISIBLE_ATTACHMENTS + 1
+    tags.forEach((tag, index) => {
+      const position = index - attachmentStart
+      if (collapsed && position >= SCENE_VISIBLE_ATTACHMENTS && position < attachmentCount) {
+        if (position === SCENE_VISIBLE_ATTACHMENTS) {
+          const more = list.createEl('button', {
+            text: `展开另外 ${attachmentCount - SCENE_VISIBLE_ATTACHMENTS} 份`,
+            cls: 'ai-linzi-scene-more',
+            attr: { type: 'button' },
+          })
+          more.onclick = () => {
+            this.sceneTagsExpanded = true
+            this.refreshAuthorizedContentUi()
+          }
+        }
+        return
+      }
+      const el = list.createDiv({ cls: 'ai-linzi-scene-tag', attr: { title: tag.tooltip } })
+      el.createSpan({ text: `${tag.label}：`, cls: 'ai-linzi-scene-label' })
+      el.createSpan({ text: `《${tag.title}》`, cls: 'ai-linzi-scene-title' })
+      const remove = el.createEl('button', {
+        cls: 'ai-linzi-scene-remove',
+        attr: { type: 'button', 'aria-label': `不让 AI 看《${tag.title}》`, title: tag.hint ?? '不让 AI 看这份' },
+      })
+      setIcon(remove, 'x')
+      remove.onclick = () => tag.remove()
+    })
+    if (attachmentCount > 0) {
+      const actions = list.createDiv({ cls: 'ai-linzi-scene-actions' })
+      const changeBtn = actions.createEl('button', { text: '增减附件', attr: { type: 'button' } })
+      changeBtn.onclick = (event) => void this.openAttachmentMenu(event)
+      const clearBtn = actions.createEl('button', { text: '清除附件', attr: { type: 'button' } })
+      clearBtn.onclick = () => this.clearAuthorizedContent()
+    }
+  }
+
   private async authorizedContentContext(
     currentNotePath?: string,
+    /** AI 自己决定读哪篇时，库里的附件只给标题；电脑里的表格仍随消息带上。 */
+    uploadsOnly = false,
   ): Promise<{ items: { filename: string; path: string; text: string }[] } | undefined> {
     if (
       this.authorizedContentPaths.length === 0 &&
@@ -4428,8 +5126,8 @@ class ChatView extends ItemView {
     const limits = this.authorizedContentLimits(capabilities)
     const items: { filename: string; path: string; text: string }[] = []
     let totalChars = 0
-    for (const path of this.authorizedContentPaths) {
-      if (path === currentNotePath) continue
+    for (const path of uploadsOnly ? [] : this.authorizedContentPaths) {
+      if (path === currentNotePath || this.isExcluded(path)) continue
       const file = this.app.vault.getAbstractFileByPath(path)
       if (!(file instanceof TFile)) continue
       const text = (await readLocalDocumentText(this.app, file, limits.maxPerFileChars, 'chat')).text
@@ -4471,7 +5169,8 @@ class ChatView extends ItemView {
     if (items.length > limits.maxFiles) {
       throw new Error(`单次最多带上 ${limits.maxFiles} 份资料`)
     }
-    this.authorizedContentChars = totalChars
+    for (const attachment of this.uploadedSpreadsheetAttachments) this.sentUploadIds.add(attachment.id)
+    if (!uploadsOnly) this.authorizedContentChars = totalChars
     this.refreshAuthorizedContentUi()
     return items.length > 0 ? { items } : undefined
   }
@@ -4529,6 +5228,7 @@ class ChatView extends ItemView {
     } catch {
       // 能力接口临时不可用时使用 Starter 的单文件保守上限；服务端仍会做最终校验。
     }
+    if (this.isExcluded(file.path)) throw new Error(EXCLUDED_CURRENT_NOTE_MESSAGE)
     const result = await readLocalDocumentText(this.app, file, maxChars, 'skill')
     return { filename: file.name, text: result.text.trim(), path: file.path }
   }
@@ -4537,6 +5237,7 @@ class ChatView extends ItemView {
   private messagesForApi(): WireMessage[] {
     // 技能进度状态条与多候选卡都是本机 UI，不属于对话上下文；发给 API 前整条剥离。
     return this.messages
+      .slice(this.historyCutIndex())
       .filter((message) =>
         !message.localSkillStatus && !message.localSkillChoice &&
           !message.articleVideoReview && !message.articleVideoTurn && !message.illustrationDelivery)
@@ -4577,8 +5278,10 @@ class ChatView extends ItemView {
   private recentArticleVideoReviewMessage(): WireMessage | undefined {
     for (let index = this.messages.length - 1; index >= 0; index -= 1) {
       const message = this.messages[index]
-      const phase = message.articleVideoReview?.phase
-      if (phase && !['superseded', 'cancelled'].includes(phase)) return message
+      const review = message.articleVideoReview
+      if (!review || ['superseded', 'cancelled'].includes(review.phase)) continue
+      // 最近这条的原文点过 ×：不接着改它，也不能往前找另一篇文章的脚本来改。
+      return this.isExcluded(review.sourcePath) ? undefined : message
     }
     return undefined
   }
@@ -4626,6 +5329,7 @@ class ChatView extends ItemView {
         this.renderMessages()
         return
       }
+      if (this.isExcluded(draft.sourcePath)) throw new Error(EXCLUDED_CURRENT_NOTE_MESSAGE)
       this.postSkillStatus(`📝 设置已确认，正在为《${draft.sourceName}》生成主对话脚本…`, statusId)
       const review = await prepareArticleVideoDraft(this.plugin, draft)
       for (const message of this.messages) {
@@ -4695,6 +5399,10 @@ class ChatView extends ItemView {
   private async confirmArticleVideoReview(message: WireMessage): Promise<void> {
     const review = message.articleVideoReview
     if (!review || this.builtInArticleVideoRunning) return
+    if (this.isExcluded(review.sourcePath)) {
+      new Notice(EXCLUDED_CURRENT_NOTE_MESSAGE, 7000)
+      return
+    }
     for (const stale of this.messages) {
       if (
         stale.localSkillStatus &&
@@ -4778,7 +5486,7 @@ class ChatView extends ItemView {
   }
 
   private recentLocalSkillPath(): string | undefined {
-    for (let index = this.messages.length - 1; index >= 0; index--) {
+    for (let index = this.messages.length - 1; index >= this.historyCutIndex(); index--) {
       const path = this.messages[index].localSkillPath
       if (path) return path
     }
@@ -4786,7 +5494,7 @@ class ChatView extends ItemView {
   }
 
   private recentConsultationWorkflowSourcePath(): string | undefined {
-    for (let index = this.messages.length - 1; index >= 0; index--) {
+    for (let index = this.messages.length - 1; index >= this.historyCutIndex(); index--) {
       const message = this.messages[index]
       const storedPath = message.consultationWorkflowSourcePath
       if (storedPath) {
@@ -4810,7 +5518,7 @@ class ChatView extends ItemView {
   }
 
   private recentConsultationBriefDraft(): CustomerConsultationBriefDraft | undefined {
-    for (let index = this.messages.length - 1; index >= 0; index--) {
+    for (let index = this.messages.length - 1; index >= this.historyCutIndex(); index--) {
       const draft = this.messages[index].consultationBriefDraft
       if (draft?.version === 1 && draft.markdown.trim() && draft.pngPath.trim()) return draft
     }
@@ -4849,12 +5557,13 @@ class ChatView extends ItemView {
     } catch {
       // 能力接口短暂不可用时使用 Starter 保守上限；不改换已锁定的源文件。
     }
+    if (this.isExcluded(file.path)) throw new Error(EXCLUDED_CURRENT_NOTE_MESSAGE)
     const result = await readLocalDocumentText(this.app, file, maxChars, 'skill')
     return { filename: file.name, text: result.text.trim(), path: file.path }
   }
 
   private recentPendingVaultQuestion(): { message: WireMessage; question: PendingVaultQuestion } | undefined {
-    for (let index = this.messages.length - 1; index >= 0; index--) {
+    for (let index = this.messages.length - 1; index >= this.historyCutIndex(); index--) {
       const message = this.messages[index]
       const question = message.vaultQuestion
       if (!question || question.answeredAt) continue
@@ -4881,7 +5590,7 @@ class ChatView extends ItemView {
   }
 
   private hasPendingSkillCreatorInterview(): boolean {
-    for (let index = this.messages.length - 1; index >= 0; index--) {
+    for (let index = this.messages.length - 1; index >= this.historyCutIndex(); index--) {
       const message = this.messages[index]
       if (message.role !== 'assistant' || message.localSkillStatus) continue
       // 只看最近一条可见 AI 回复。新一轮已经生成 Skill 包后，
@@ -4892,7 +5601,7 @@ class ChatView extends ItemView {
   }
 
   private recentPendingSkillCreatorDraft(): { name: string; messageId: string } | undefined {
-    for (let index = this.messages.length - 1; index >= Math.max(0, this.messages.length - 20); index--) {
+    for (let index = this.messages.length - 1; index >= Math.max(this.historyCutIndex(), this.messages.length - 20); index--) {
       const message = this.messages[index]
       if (message.role !== 'assistant' || message.localSkillStatus) continue
       const raw = message.parts.map((part) => part.text).join('')
@@ -4906,7 +5615,7 @@ class ChatView extends ItemView {
   }
 
   private recentPendingSkillUpdatePath(): string | undefined {
-    for (let index = this.messages.length - 1; index >= 0; index--) {
+    for (let index = this.messages.length - 1; index >= this.historyCutIndex(); index--) {
       const message = this.messages[index]
       if (message.role !== 'assistant' || message.localSkillStatus) continue
       return message.skillUpdatePendingPath
@@ -4916,7 +5625,7 @@ class ChatView extends ItemView {
 
   /** 取得上一条可直接写入 Markdown 的 AI 正文；所有本机协议块都先剥离。 */
   private lastAssistantContentForReplace(): string | undefined {
-    for (let index = this.messages.length - 2; index >= 0; index--) {
+    for (let index = this.messages.length - 2; index >= this.historyCutIndex(); index--) {
       const message = this.messages[index]
       if (message.role !== 'assistant' || message.imageResult || message.aiImageResult) continue
       const raw = message.parts.map((part) => part.text).join('')
@@ -4986,6 +5695,7 @@ class ChatView extends ItemView {
           type: 'text',
           text: '已结束这轮操作。不会再调用模型或执行本地动作；已经生成的文件保持不变。',
         }],
+        readReceipt: this.noticeReceipt(),
         localSkillPath: unansweredVaultQuestion.message.localSkillPath,
       })
       this.inputEl.value = ''
@@ -5105,7 +5815,7 @@ class ChatView extends ItemView {
   private localPathContext(): { folderPaths: string[] } | undefined {
     const paths = this.authorizedContentFolderPaths.filter(Boolean)
     const cutoff = Date.now() - 30 * 60 * 1000
-    for (let index = this.messages.length - 1; index >= 0 && paths.length < 8; index--) {
+    for (let index = this.messages.length - 1; index >= this.historyCutIndex() && paths.length < 8; index--) {
       const actionId = this.messages[index].vaultActionId
       if (!actionId) continue
       const record = this.plugin.getVaultActionRecord(actionId)
@@ -5174,6 +5884,8 @@ class ChatView extends ItemView {
     const turnAbort = new AbortController()
     this.activeTurnAbort = turnAbort
     this.sending = true
+    this.restoreEpoch += 1
+    const settled = this.trackTurn()
     this.setSendingUi(true)
     this.renderMessages(true)
 
@@ -5182,6 +5894,24 @@ class ChatView extends ItemView {
     let skillUpdateTargetPath: string | undefined
     let consultationWorkflowTaskTurn = false
     let activeLocalSkillPath: string | undefined
+    // 发送这一刻手边有哪些文件，在任何等待之前就定下来；之后切换标签页不会换成别的。
+    const atSend = {
+      currentPath: this.plugin.rememberCurrentMarkdownFile()?.path,
+      attachmentPaths: [...this.authorizedContentPaths],
+      previousPath: this.previousNotePath(),
+      lastSourced: this.lastSourcedTurn(),
+      starterPath: this.starterNotePath,
+    }
+    this.starterNotePath = ''
+    const ledger = new ReadLedger()
+    this.activeTurnLedger = ledger
+    this.activeTurnPaths = new Set(
+      [atSend.currentPath, atSend.previousPath, atSend.starterPath, this.longDocumentPath, ...atSend.attachmentPaths]
+        .filter((path): path is string => Boolean(path))
+        .map(normalizeScenePath),
+    )
+    this.activeTurnImages = imageAttachments
+    this.refreshAuthorizedContentUi()
     try {
       const unansweredVaultQuestion = this.recentUnansweredVaultQuestion()
       if (
@@ -5203,6 +5933,7 @@ class ChatView extends ItemView {
             type: 'text',
             text: '已结束这轮操作。不会再调用模型或执行本地动作；已经生成的文件保持不变。',
           }],
+          readReceipt: this.noticeReceipt(),
           localSkillPath: unansweredVaultQuestion.message.localSkillPath,
         })
         await this.persistNow()
@@ -5310,13 +6041,23 @@ class ChatView extends ItemView {
       if (skillUpdateTargetPath && !skillUpdateTarget) {
         throw new Error(`要更新的 Skill 已被移动或删除：${skillUpdateTargetPath}`)
       }
-      skillUpdaterTurn = Boolean(skillUpdateTarget)
       const skillUpdateRoot = skillUpdateTarget
         ? skillUpdateTarget.path.replace(/\/SKILL\.md$/u, '')
         : undefined
       if (skillUpdateTarget && skillUpdateRoot === skillUpdateTarget.path) {
         throw new Error('旧版单文件 Skill 暂不支持自动覆盖更新；请先导出并改为文件夹形式。')
       }
+      const excludedInSkill = skillUpdateTarget && skillUpdateRoot
+        ? this.isExcluded(skillUpdateTarget.path) ? skillUpdateTarget.path : this.vaultAccess.deniedUnder?.(skillUpdateRoot)
+        : undefined
+      if (excludedInSkill) {
+        throw new Error(
+          `这个 Skill 里的《${sceneFileTitle(excludedInSkill)}》你点过 ×，AI 看不到它，所以没有开始修改。` +
+          '要一起改，请把它关掉再重新打开，然后重新发送。',
+        )
+      }
+      // 上面拦下时不算进入修改流程，后面说别的事照常聊。
+      skillUpdaterTurn = Boolean(skillUpdateTarget)
       const skillUpdateSource = skillUpdateTarget && skillUpdateRoot
         ? await buildSkillUpdateSource(this.skillUpdateHost, skillUpdateRoot, skillUpdateTarget.name)
         : undefined
@@ -5382,6 +6123,7 @@ class ChatView extends ItemView {
         if (!lockedFile) {
           throw new Error('没有找到当前打开的笔记。请先打开要沉淀的笔记再发送。')
         }
+        if (this.isExcluded(lockedFile.path)) throw new Error(EXCLUDED_CURRENT_NOTE_MESSAGE)
         const result = await feedKnowledgeWithResult(this.plugin, lockedFile)
         const reply = result.status === 'saved'
           ? `✅ 已把「${lockedFile.path}」存入 AI霖子知识库的「${result.sectionTitle ?? '对应章节'}」。`
@@ -5400,7 +6142,7 @@ class ChatView extends ItemView {
         return
       }
       if (this.longDocumentPath) {
-        await this.startLongDocumentTask(text, turnAbort.signal)
+        await this.startLongDocumentTask(text, atSend.currentPath ?? '', turnAbort.signal)
         return
       }
       if (isLocalSkillListIntent(text)) {
@@ -5493,6 +6235,7 @@ class ChatView extends ItemView {
       const localSkill =
         localSkillMatch.kind === 'matched' ? localSkillMatch.skill : undefined
       activeLocalSkillPath = localSkill?.path
+      if (localSkill && this.isExcluded(localSkill.path)) throw new Error(EXCLUDED_CURRENT_NOTE_MESSAGE)
       const automaticLocalSkill =
         localSkillMatch.kind === 'matched' && localSkillMatch.automatic === true
       // Skill 的输出方式是默认值；用户本轮明确说“只读取/先不要写入”时，
@@ -5514,10 +6257,46 @@ class ChatView extends ItemView {
       const allUserContentSourceDenied = isAllUserContentSourceExplicitlyDenied(text)
       const currentNoteSourceDenied =
         allUserContentSourceDenied || isCurrentNoteSourceExplicitlyDenied(text)
-      const currentNoteReference = currentNoteSourceDenied
-        ? 'none'
-        : resolveCurrentNoteReference(text, Boolean(recentCurrentNotePath))
+      // “处理当前笔记”按钮锁定的那一篇；用户在同一句里又说不用它时，以说的为准。
+      const starterPath = currentNoteSourceDenied ? '' : atSend.starterPath
+      const currentNoteReference = starterPath
+        ? 'active'
+        : currentNoteSourceDenied
+          ? 'none'
+          : resolveCurrentNoteReference(text, Boolean(recentCurrentNotePath))
+      // 由 AI 自己决定读哪篇：普通文字对话只带文件标题，不预先带任何正文。
+      // 直接改当前笔记、换配图、整篇覆盖、删除这几条已有专用确认流程的路不变。
+      const aiReadsFiles = await this.plugin.aiReadsFiles(turnAbort.signal)
+      const noteShortcutTurn =
+        Boolean(starterPath) ||
+        singleIllustrationIntent ||
+        illustrationEdit ||
+        isFullCurrentNoteReplaceIntent(text) ||
+        isExplicitCurrentNoteTrashRequest(text) ||
+        (
+          currentNoteReference !== 'none' &&
+          namesCurrentNote(text) &&
+          isNoteEditIntent(withoutNegatedEdits(text)) &&
+          !isStructuredNoteWriteIntent(text)
+        )
+      const sceneTurn =
+        aiReadsFiles &&
+        !localSkill &&
+        !skillCreatorTurn &&
+        !skillUpdaterTurn &&
+        !consultationWorkflowTaskTurn &&
+        !noteShortcutTurn &&
+        imageAttachments.length === 0
+      // “处理当前笔记”按钮只直接带上锁定的那一篇；库里的其他附件照样只给标题。
+      const starterScene =
+        aiReadsFiles && Boolean(starterPath) && !localSkill && !skillCreatorTurn && !skillUpdaterTurn &&
+        !consultationWorkflowTaskTurn && !singleIllustrationIntent && !illustrationEdit &&
+        !(isNoteEditIntent(withoutNegatedEdits(text)) && !isStructuredNoteWriteIntent(text)) &&
+        imageAttachments.length === 0
+      const starterWithAttachments = starterScene &&
+        atSend.attachmentPaths.some((path) => path !== starterPath && !this.isExcluded(path))
       const currentNoteRequested =
+        !sceneTurn &&
         !skillCreatorTurn &&
         !skillUpdaterTurn &&
         !consultationWorkflowTaskTurn &&
@@ -5533,13 +6312,18 @@ class ChatView extends ItemView {
       let noteContext = consultationWorkflowTaskTurn
         ? await this.consultationWorkflowSourceContext(consultationWorkflowSourcePath)
         : currentNoteRequested
-          ? await this.currentNoteContext(currentNoteReference === 'locked' ? recentCurrentNotePath : undefined)
+          ? await this.currentNoteContext(
+              starterPath || (currentNoteReference === 'locked' ? recentCurrentNotePath : undefined),
+            )
           : undefined
       if (consultationWorkflowTaskTurn && !noteContext) {
         throw new Error(
           '没有读取到这个咨询闭环第 1 步锁定的原始材料。' +
             '如果文件已移动或删除，请回到第 1 步重新选择这份逐字稿。',
         )
+      }
+      if (starterPath && currentNoteRequested && !noteContext) {
+        throw new Error(`《${sceneFileTitle(starterPath)}》已经移动、改名或是空白笔记，没有发送。请重新打开它再试。`)
       }
       if (currentNoteRequested && !noteContext) {
         throw new Error('没有读取到目标笔记。请先点开要处理的笔记，再重新发送这条要求。')
@@ -5610,6 +6394,7 @@ class ChatView extends ItemView {
             path: noteContext.path,
             kind: 'current-note',
           }],
+          openNotePath: aiReadsFiles ? atSend.currentPath ?? '' : undefined,
           vaultWriteSnapshots: this.plugin.captureVaultWriteSnapshots(plan),
         })
         await this.persistNow()
@@ -5619,17 +6404,38 @@ class ChatView extends ItemView {
       // 本轮也不能顺带发送；附件不清空，下一次普通对话仍可继续使用。
       const authorizedContent = localSkillHasPrimaryInput || skillUpdaterTurn
         ? undefined
-        : await this.authorizedContentContext(noteContext?.path)
+        : await this.authorizedContentContext(noteContext?.path, sceneTurn || starterWithAttachments)
+      const scene = sceneTurn
+        ? await this.buildSceneTurn(atSend)
+        : starterScene
+          ? await this.buildSceneTurn({
+              currentPath: starterPath,
+              attachmentPaths: atSend.attachmentPaths.filter((path) => path !== starterPath),
+            })
+          : undefined
+      // 材料定下来了：只有这一轮真的带着的文件，点 × 才需要停下整轮。
+      const skillFolders = [skillUpdateTarget?.path, localSkill?.path]
+      this.activeTurnPaths = new Set([
+        noteContext?.path,
+        this.longDocumentPath,
+        ...(authorizedContent?.items ?? []).map((item) => item.path),
+        ...(scene?.files ?? []).map((file) => file.path),
+        ...(skillFolders.some(Boolean)
+          ? this.app.vault.getFiles().map((file) => file.path)
+              .filter((path) => skillFolders.some((skill) => isInsideSkill(normalizeScenePath(path), skill)))
+          : []),
+      ].filter((path): path is string => Boolean(path)).map(normalizeScenePath))
       // “修改第一张图片/封面”属于配图修改，不得误送进正文局部补丁协议。
       // 图片修改会在 AI 回复下方显示专用入口，先预览候选图再由用户确认替换。
       const singleIllustration = Boolean(noteContext && singleIllustrationIntent)
       const directNoteEdit = Boolean(
         noteContext &&
+          !starterWithAttachments &&
           !illustrationEdit &&
           !singleIllustration &&
           !automaticLocalSkill &&
           !isStructuredNoteWriteIntent(text) &&
-          isNoteEditIntent(text),
+          isNoteEditIntent(aiReadsFiles ? withoutNegatedEdits(text) : text),
       )
       const noteEdit =
         directNoteEdit ||
@@ -5645,6 +6451,7 @@ class ChatView extends ItemView {
       // 结合知识库、目录或其他资料时才扩大到 Vault 工具循环。
       const currentNoteOnlyTurn = Boolean(
         noteContext &&
+          !starterWithAttachments &&
           currentNoteReference !== 'none' &&
           !consultationWorkflowTaskTurn &&
           !shouldSearchVaultBeyondCurrentNote(text) &&
@@ -5656,6 +6463,7 @@ class ChatView extends ItemView {
             )
           ),
       )
+      this.turnSkipsMemories = this.isFirstTurnAfterCut()
       const contextMode = pluginContextModeForTurn({
         currentNoteOnly: currentNoteOnlyTurn,
         skillManagement: skillCreatorTurn || skillUpdaterTurn,
@@ -5817,6 +6625,8 @@ class ChatView extends ItemView {
             // 直接进入 addTask 执行轮；不得再次让模型判断是否要搜 Vault。
             forceCloudToolsTurn: consultationWorkflowTaskTurn,
             contextMode,
+            scene,
+            ledger,
           }
           agentResult = localSkill?.name === WEEKLY_BUSINESS_DASHBOARD_SKILL_NAME
             ? await this.runWeeklyBusinessDashboard(vaultAgentInput)
@@ -5840,11 +6650,10 @@ class ChatView extends ItemView {
           // 取回指纹；绝不在用户确认时重新扫描，避免把未读变化写进基线。
           weeklyBusinessScan = this.plugin.vaultAgent.latestWeeklyBusinessScan()
         }
-        answerSources = [
-          ...new Map(
-            [...answerSources, ...agentResult.sources].map((source) => [source.path, source]),
-          ).values(),
-        ]
+        const allSources = [...answerSources, ...agentResult.sources]
+        answerSources = aiReadsFiles
+          ? keepStrongestSources(allSources)
+          : [...new Map(allSources.map((source) => [source.path, source])).values()]
         if (
           (consultationWorkflowTaskTurn || localSkill?.name === CONSULTATION_WORKFLOW_SKILL_NAME) &&
           !consultationWorkflowSourcePath
@@ -5883,7 +6692,7 @@ class ChatView extends ItemView {
         } else if (streamed?.kind === 'ok') {
           answer = streamed.text
         } else {
-          const data = await this.plugin.api('/api/plugin/v1/chat', {
+          const data = await this.postChat({
             method: 'POST',
             signal: turnAbort.signal,
             body: {
@@ -5986,6 +6795,10 @@ class ChatView extends ItemView {
         role: 'assistant',
         parts: [{ type: 'text', text: visibleAnswer }],
         vaultSources: answerSources,
+        openNotePath: aiReadsFiles && answerSources?.length ? atSend.currentPath ?? '' : undefined,
+        readReceipt: aiReadsFiles
+          ? { ...(answer.startsWith('⚠️') ? { hidden: true as const } : {}), ...ledger.toReceipt() }
+          : undefined,
         vaultWriteSnapshots: pendingVaultPlan
           ? this.plugin.captureVaultWriteSnapshots(pendingVaultPlan)
           : undefined,
@@ -6078,6 +6891,7 @@ class ChatView extends ItemView {
               ? `${batchStoppedMessage(this.pendingVaultTask)}\n\n已经发出的这一轮可能已产生少量积分。`
               : '⏹️ 已停止当前任务。已经发出的这一轮可能已产生少量积分，后续请求和批次不会继续。',
           }],
+          readReceipt: this.noticeReceipt(ledger),
           localSkillPath: activeLocalSkillPath,
         })
         await this.persistNow()
@@ -6086,6 +6900,7 @@ class ChatView extends ItemView {
           id: uid(),
           role: 'assistant',
           parts: [{ type: 'text', text: `⚠️ ${msg}` }],
+          readReceipt: this.noticeReceipt(ledger),
           localSkillPath: activeLocalSkillPath,
           skillCreatorPending: skillCreatorTurn || undefined,
           skillUpdatePendingPath: skillUpdaterTurn ? skillUpdateTargetPath : undefined,
@@ -6102,6 +6917,10 @@ class ChatView extends ItemView {
     } finally {
       this.sending = false
       if (this.activeTurnAbort === turnAbort) this.activeTurnAbort = null
+      this.activeTurnLedger = null
+      this.activeTurnPaths.clear()
+      this.activeTurnImages = []
+      settled()
       this.setSendingUi(false)
       this.renderMessages()
       // 这一轮已经扣过费，顶栏积分要跟着变；capabilities 是一次轻量读取，不产生消耗。
@@ -6109,7 +6928,7 @@ class ChatView extends ItemView {
     }
   }
 
-  private async startLongDocumentTask(instruction: string, signal?: AbortSignal): Promise<void> {
+  private async startLongDocumentTask(instruction: string, openNotePath: string, signal?: AbortSignal): Promise<void> {
     const capabilities = await this.plugin.getCapabilities(true, signal)
     if (capabilities.tier !== 'pro' && capabilities.tier !== 'business') {
       throw new Error('长文任务是 Pro 及以上会员功能')
@@ -6119,6 +6938,7 @@ class ChatView extends ItemView {
     }
     const file = this.app.vault.getAbstractFileByPath(this.longDocumentPath)
     if (!(file instanceof TFile)) throw new Error('选中的长文档已经移动或删除，请重新选择')
+    if (this.isExcluded(file.path)) throw new Error(EXCLUDED_CURRENT_NOTE_MESSAGE)
     const limits = this.longDocumentLimits(capabilities)
     const document = await readLocalDocumentText(this.app, file, limits.maxChars)
     const chunks = splitLongDocument(document.text, limits.chunkChars, limits.maxChunks)
@@ -6126,6 +6946,7 @@ class ChatView extends ItemView {
     this.longDocumentTask = {
       taskId: uid(),
       path: file.path,
+      openNotePath,
       filename: file.name,
       mtime: file.stat.mtime,
       size: file.stat.size,
@@ -6143,6 +6964,7 @@ class ChatView extends ItemView {
   private async processLongDocumentTask(signal?: AbortSignal): Promise<void> {
     const task = this.longDocumentTask
     if (!task) return
+    if (this.isExcluded(task.path)) throw new Error(EXCLUDED_CURRENT_NOTE_MESSAGE)
     const file = this.app.vault.getAbstractFileByPath(task.path)
     if (!(file instanceof TFile) || file.stat.mtime !== task.mtime || file.stat.size !== task.size) {
       task.stage = 'paused'
@@ -6204,6 +7026,11 @@ class ChatView extends ItemView {
           filename: task.filename,
           path: task.path,
         }],
+        openNotePath: this.plugin.aiReadsFilesCached() ? task.openNotePath : undefined,
+        readReceipt: this.plugin.aiReadsFilesCached()
+          ? { items: [{ title: sceneFileTitle(task.path), path: task.path, kind: 'read',
+              fromStart: task.totalChars, chars: task.totalChars, full: true }] }
+          : undefined,
       })
       this.longDocumentTask = null
       this.longDocumentPath = ''
@@ -6224,6 +7051,9 @@ class ChatView extends ItemView {
     const turnAbort = new AbortController()
     this.activeTurnAbort = turnAbort
     this.sending = true
+    this.restoreEpoch += 1
+    const settled = this.trackTurn()
+    this.activeTurnPaths = new Set([normalizeScenePath(this.longDocumentTask.path)])
     this.setSendingUi(true)
     try {
       await this.processLongDocumentTask(turnAbort.signal)
@@ -6234,6 +7064,8 @@ class ChatView extends ItemView {
     } finally {
       this.sending = false
       if (this.activeTurnAbort === turnAbort) this.activeTurnAbort = null
+      this.activeTurnPaths.clear()
+      settled()
       this.setSendingUi(false)
       this.renderMessages()
     }
@@ -6250,6 +7082,7 @@ class ChatView extends ItemView {
       id: uid(),
       role: 'assistant',
       parts: [{ type: 'text', text: `已取消《${task.filename}》的长文任务，没有生成残缺结果。` }],
+      readReceipt: this.noticeReceipt(),
     })
     void this.persistNow()
     this.renderMessages()
@@ -6533,6 +7366,12 @@ class ChatView extends ItemView {
   }
 
   enterInterviewMode() {
+    if (this.sending) {
+      void this.settleBeforeSwitch().then((ready) => {
+        if (ready) this.enterInterviewMode()
+      })
+      return
+    }
     this.clearAuthorizedContent()
     this.mode = 'interview'
     this.resetConversationIdentity()
@@ -6585,7 +7424,7 @@ class ChatView extends ItemView {
         'Content-Type': 'application/json',
         'X-AI-Linzi-Plugin-Version': this.plugin.manifest.version,
       },
-      body: JSON.stringify({ messages: this.messages }),
+      body: JSON.stringify({ messages: this.messagesForApi() }),
       signal,
     })
     const responseText = await res.text()
@@ -6619,6 +7458,7 @@ class ChatView extends ItemView {
     signal?: AbortSignal
     localSkillContext: ActiveLocalSkillContext | undefined
     vaultAccess: boolean
+    ledger?: ReadLedger
   }): Promise<{
     text: string
     sources: VaultMessageSource[]
@@ -6638,6 +7478,7 @@ class ChatView extends ItemView {
       .getFiles()
       .filter((file) =>
         file.stat.mtime >= cutoff &&
+        !this.isExcluded(file.path) &&
         !isProtectedVaultPath(file.path, skillRoot) &&
         file.path !== skillRoot &&
         !file.path.startsWith(`${skillRoot}/`) &&
@@ -6657,12 +7498,15 @@ class ChatView extends ItemView {
       size: file.stat.size,
     }))
     const scan: WeeklyBusinessScanState = { sinceDays, capturedAt: now, files: fingerprints }
+    // 清单里的每一份都会进这次周报：从这里起点掉任何一份，都停下整轮。
+    for (const file of recentFiles) this.activeTurnPaths.add(normalizeScenePath(file.path))
     const snapshotByPath = new Map(fingerprints.map((file) => [file.path, file]))
     const stored = await this.plugin.weeklyBusinessIndex.list()
     const selection = selectWeeklyBusinessIndexWork(fingerprints, stored)
     const currentPaths = new Set(fingerprints.map((file) => file.path))
     for (const path of selection.removedPaths) {
       throwIfAborted(input.signal)
+      if (this.isExcluded(path)) continue // 只是这条对话不用它，本机摘要留着
       await this.plugin.weeklyBusinessIndex.delete(path)
     }
     const records = new Map(
@@ -6709,6 +7553,7 @@ class ChatView extends ItemView {
           offset: number
           nextOffset: number | null
           totalChars: number
+          sourceTruncated: boolean
         }
       }> = []
       let batchChars = 0
@@ -6752,6 +7597,7 @@ class ChatView extends ItemView {
               offset: result.offset,
               nextOffset: result.nextOffset,
               totalChars: result.totalChars,
+              sourceTruncated: result.sourceTruncated === true,
             },
           })
           batchChars += result.text.length + file.path.length + 120
@@ -6771,6 +7617,7 @@ class ChatView extends ItemView {
           await this.plugin.weeklyBusinessIndex.put(skipped)
         }
       }
+      throwIfAborted(input.signal) // 读文件期间点了 ×：这一批不发
       if (batch.length === 0) break
       batchNumber += 1
       this.activityStep(
@@ -6787,6 +7634,9 @@ class ChatView extends ItemView {
           sources: batch.map(({ result: _result, ...source }) => source),
         },
       })
+      for (const item of batch) {
+        input.ledger?.addRange(item.path, item.result.offset, item.text.length, item.result.totalChars, item.result.sourceTruncated)
+      }
       const summaries = Array.isArray(data.summaries)
         ? data.summaries as Array<{ sourceId?: unknown; summary?: unknown }>
         : []
@@ -6846,6 +7696,8 @@ class ChatView extends ItemView {
     const skipped = completed.filter((record) => record.status === 'skipped')
     let reduceItems = weeklyBusinessSummaryItems(readable)
     if (reduceItems.length === 0) throw new Error('最近 7 天没有读取到可用于经营周报的正文')
+    // 没变过的文件这次用的是本机存的摘要，回执里如实写成“没读全文”。
+    for (const record of readable) input.ledger?.addSearch(record.path)
     let reduceRound = 0
     while (
       reduceItems.length > 1 ||
@@ -7007,6 +7859,10 @@ class ChatView extends ItemView {
     contextMode?: PluginContextMode
     /** 上一轮原生 ask_user 的本机续接信息；回答作为同一个 Responses 调用继续。 */
     resumeQuestion?: PendingVaultQuestion
+    /** 只带标题的手边文件清单；有它就由 AI 自己申请读正文。 */
+    scene?: SceneTurn
+    /** 记录这一轮真正交给 AI 的内容，回答下面的回执由它生成。 */
+    ledger?: ReadLedger
   }): Promise<{
     text: string
     sources: VaultMessageSource[]
@@ -7017,6 +7873,11 @@ class ChatView extends ItemView {
     throwIfAborted(input.signal)
     let recoverableNative = !input.localSkillContext && !requiresWebSearchNativeRouting(input.question) && input.vaultAccess
     let journal: VaultRunJournal | null = recoverableNative ? await loadVaultRun(this.app, this.sessionId) : null
+    if (journal && vaultRunMentions(journal, this.vaultAccess.isDenied)) {
+      // 断点里有用户点掉的文件：整份断点作废，不能靠续跑把内容带回来。
+      await clearVaultRun(this.app, this.sessionId)
+      journal = null
+    }
     if (input.resumeQuestion && !journal) recoverableNative = false
     const resumingNative = Boolean(journal && !journal.finished && (input.resumeQuestion || isVaultTaskContinuation(input.question)))
     if (!resumingNative) journal = null
@@ -7024,7 +7885,94 @@ class ChatView extends ItemView {
       throw new Error('来源文件在暂停期间发生了变化，已保留草稿。请重新发送完整任务，系统会按最新文件重新处理')
     }
     const createJournal = (): VaultRunJournal => ({ version: 1, sessionId: this.sessionId, taskId: uid(),
-      question: input.question, updatedAt: Date.now(), round: 0, snapshots: [], reads: {}, plan: [], summaries: {}, drafts: {} })
+      question: input.question, updatedAt: Date.now(), round: 0, snapshots: [], reads: {}, plan: [], summaries: {}, drafts: {},
+      ...(input.scene ? { scene: input.scene.files } : {}) })
+    const ledger = input.ledger ?? new ReadLedger()
+    // 续跑沿用开始时锁定的代号，@1 不会变成现在打开的另一篇。
+    const sceneFiles = (journal?.scene ?? input.scene?.files ?? []).filter((file) => !this.isExcluded(file.path))
+    // 续跑的清单是开始时锁定的，和现在打开哪篇、上次查了什么无关，不提醒。
+    const sinceLastTurn = journal?.scene ? {} : input.scene
+    const sceneRequest: SceneForApi | undefined = input.scene
+      ? sceneForApi(sceneFiles, input.scene.currentExcluded, sinceLastTurn)
+      : undefined
+    ledger.nameAgainst(sceneFiles.map((file) => file.path))
+    // 主对话通道已经直接带上锁定那篇的正文，清单里就不再列它；文件引擎带不了正文，要列出来让它自己读。
+    const chatSceneFiles = sceneFiles.filter((file) => file.path !== input.noteContext?.path)
+    const chatSceneRequest = !input.scene || !input.noteContext
+      ? sceneRequest
+      : chatSceneFiles.length > 0 ? sceneForApi(chatSceneFiles, input.scene.currentExcluded, sinceLastTurn) : undefined
+    const resolveSceneCalls = (calls: VaultAgentToolCall[]): VaultAgentToolCall[] =>
+      sceneFiles.length === 0 ? calls : calls.map((call) => {
+        if (call.name !== 'read_note') return call
+        const file = resolveSceneRef(call.arguments.path, sceneFiles, (path) =>
+          this.app.vault.getAbstractFileByPath(path) instanceof TFile)
+        return file && file !== 'unknown' ? { ...call, arguments: { ...call.arguments, path: file.path } } : call
+      })
+    let attachmentCharsUsed = 0
+    /** 手边文件一次读到底；其他文件按 AI 给的参数分段读。 */
+    const executeVaultReads = async (
+      calls: VaultAgentToolCall[],
+    ): Promise<{ results: VaultAgentToolResult[]; sources: VaultMessageSource[] }> => {
+      if (!input.scene) {
+        return this.plugin.vaultAgent.executeCalls(calls, input.localSkillContext, this.vaultAccess)
+      }
+      const results: VaultAgentToolResult[] = []
+      const found: VaultMessageSource[] = []
+      for (const call of calls) {
+        const file = call.name === 'read_note'
+          ? sceneFiles.find((item) => item.path === call.arguments.path)
+          : undefined
+        if (!file) {
+          const one = await this.plugin.vaultAgent.executeCalls([call], undefined, this.vaultAccess)
+          results.push(...one.results)
+          found.push(...one.sources)
+          continue
+        }
+        const attachment = file.role === 'attachment'
+        const maxChars = attachment
+          ? Math.min(input.scene.attachmentMaxChars, input.scene.attachmentTotalChars - attachmentCharsUsed)
+          : input.scene.noteMaxChars
+        if (maxChars <= 0) {
+          results.push({
+            callId: call.id,
+            name: call.name,
+            ok: false,
+            output: `附件合计已经读到 ${input.scene.attachmentTotalChars.toLocaleString('zh-CN')} 字上限，《${file.title}》没有读。请基于已读内容回答并说明这一份没读到。`,
+          })
+          continue
+        }
+        const one = await this.plugin.vaultAgent.readSceneFile(call, file, { maxChars, access: this.vaultAccess })
+        results.push(...one.results)
+        if (attachment) {
+          attachmentCharsUsed += one.results.reduce((sum, item) => sum + deliveredTextChars(item), 0)
+        }
+        found.push(...one.sources.map((source): VaultMessageSource => attachment
+          ? { ...source, attached: true }
+          // 找到的那份记成普通读取，不能盖过打开的这篇，变成下一问的“上一篇”。
+          : file.role === 'found' ? source : { ...source, sourceId: `current-note:${file.path}`, kind: 'current-note' }))
+      }
+      return { results, sources: found }
+    }
+    /**
+     * 只读了当前或上一篇、没有翻别的资料时，和“只处理这一篇”一样不带跨对话记忆，
+     * 免得把别的客户的内容混进来；用户要求结合知识库时照常全带。
+     */
+    const contextModeNow = (): PluginContextMode | undefined => {
+      if (input.contextMode || !input.scene) return input.contextMode
+      const read = ledger.readPaths()
+      const noteRead = sceneFiles.some((file) =>
+        file.role !== 'attachment' && read.has(normalizeScenePath(file.path)))
+      const onlyScene = [...read].every((path) =>
+        sceneFiles.some((file) => normalizeScenePath(file.path) === path))
+      return noteRead && onlyScene && !ledger.usedSearch() && !shouldSearchVaultBeyondCurrentNote(input.question)
+        ? 'source-only'
+        : undefined
+    }
+    let sceneReminded = false
+    let countReminded = false
+    let deferredReminders = 0
+    let errandReminders = 0
+    let sceneClaimUnfixed = false
 
     const requestedBatchMode = isVaultBatchTask([
       input.question,
@@ -7090,6 +8038,7 @@ class ChatView extends ItemView {
             : undefined,
       )
       toolResults = merged.results
+      ledger.absorb(toolResults)
       if (this.pendingVaultTask?.batch) {
         this.rememberVaultBatchToolResults(this.pendingVaultTask.id, toolResults)
       }
@@ -7102,6 +8051,7 @@ class ChatView extends ItemView {
     const callNativeStep = async (
       body: Record<string, unknown>,
     ): Promise<Record<string, unknown>> => {
+      this.assertNothingExcluded(body)
       if (recoverableNative) {
         journal ??= createJournal()
         return recoverableVaultStep({
@@ -7147,6 +8097,12 @@ class ChatView extends ItemView {
         status: this.pendingVaultTask.batch.status,
         total: progress.total,
         completed: progress.completed,
+        ...(progress.truncated > 0 ? {
+          truncated: progress.truncated,
+          truncatedFilenames: (this.pendingVaultTask.batch.truncatedPaths ?? [])
+            .map((path) => path.split('/').at(-1) ?? path)
+            .slice(0, 12),
+        } : {}),
         inProgress: progress.inProgress,
         failed: progress.failed,
         pendingFolderCount: progress.pendingFolders,
@@ -7185,7 +8141,7 @@ class ChatView extends ItemView {
       return [
         '⏸️ 这次批量处理已保存本机断点，没有把部分结果冒充全部完成。',
         progress
-          ? `当前清单：已完整读取 ${progress.completed}/${progress.total} 份，读取中 ${progress.inProgress} 份，失败 ${progress.failed} 份，待翻目录 ${progress.pendingFolders} 个。`
+          ? `当前清单：${batchReadSummary(progress)}，读取中 ${progress.inProgress} 份，失败 ${progress.failed} 份，待翻目录 ${progress.pendingFolders} 个。`
           : '',
         '回到本对话直接说“继续”，AI霖子会从未完成清单接着跑；不需要重新指定文件夹。',
       ].filter(Boolean).join('\n\n')
@@ -7215,7 +8171,7 @@ class ChatView extends ItemView {
           name: 'read_skill_file' as const,
           arguments: { path, offset: 0, maxChars: 16_000 },
         })),
-      ], input.localSkillContext)
+      ], input.localSkillContext, this.vaultAccess)
       appendToolResults(preload.results)
       sources.push(...preload.sources)
       this.activityStep('🧩 已查看知识库目录，并预读咨询闭环规则（未读取无关正文）')
@@ -7235,7 +8191,7 @@ class ChatView extends ItemView {
         name: 'read_recent_documents' as const,
         arguments: { sinceDays: 7, offset: 0, maxChars: 70_000 },
       }
-      const preload = await this.plugin.vaultAgent.executeCalls([seed], input.localSkillContext)
+      const preload = await this.plugin.vaultAgent.executeCalls([seed], input.localSkillContext, this.vaultAccess)
       let current = preload.results[0]
       let page = 1
       let projectedChars =
@@ -7285,7 +8241,7 @@ class ChatView extends ItemView {
               ? Number(parsed.nextCharOffset)
               : 0,
           },
-        }], input.localSkillContext)
+        }], input.localSkillContext, this.vaultAccess)
         const nextResult = followup.results[0]
         if (!nextResult) break
         preload.results.push(nextResult)
@@ -7334,7 +8290,7 @@ class ChatView extends ItemView {
     // 用户措辞本身就是整理/移动/删除/写入类请求（含否定与只读豁免判定）。
     // round 0 仍走 auto 保留自主反问空间，但这类请求：①任务标记为 organize，
     // 合法反问收尾后任务保留，「全部整理/继续」能承接升级；②绝不允许零工具、
-    // 零方案的口头收尾（阿正 No.153 案，工单第七节 08-18 追记）。
+    // 零方案的口头收尾（2026-08-18 用户反馈）。
     const mutationAsk = detectVaultAgentIntent(input.question) === 'organize'
     let intent: VaultAgentIntent = upgradeVaultIntent(input.intent, {
       question: input.question,
@@ -7390,7 +8346,7 @@ class ChatView extends ItemView {
           ...(!task.batch ? task.sourcePaths.map((item) => item.path) : []),
           ...(task.targetPath ? [task.targetPath] : []),
         ]),
-      ].slice(0, 6)
+      ].filter((path) => !this.isExcluded(path)).slice(0, 6)
       // 普通（非批量）任务重启后仍按旧逻辑重建少量工具结果。批量任务
       // 由上面的持久化清单与精确游标驱动，避免一次重读太多正文。
       if (rehydratePaths.length > 0 && cachedBatchResults.length === 0) {
@@ -7400,6 +8356,7 @@ class ChatView extends ItemView {
             name: 'read_note' as const,
             arguments: { path, offset: 0, maxChars: 16_000 },
           })),
+          this.vaultAccess,
         )
         appendToolResults(rehydrated.results)
         sources.push(...rehydrated.sources)
@@ -7487,7 +8444,7 @@ class ChatView extends ItemView {
       }
       if (call.name !== 'read_note' || typeof call.arguments.path !== 'string') return
       const path = call.arguments.path.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')
-      if (!path) return
+      if (!path || this.isExcluded(path)) return // 点掉的文件不算“读取失败”，也不进清单
       // 即使第一份读取就失败，也要先把准确路径纳入清单，断点才能如实展示失败项。
       updateTask({ type: 'search', candidatePaths: [path] })
       if (!this.pendingVaultTask?.batch) return
@@ -7512,8 +8469,10 @@ class ChatView extends ItemView {
       }
       let nextOffset: number | null = null
       let totalChars: number | undefined
+      let truncated = false
       try {
-        const parsed = JSON.parse(result.output) as { nextOffset?: unknown; totalChars?: unknown }
+        const parsed = JSON.parse(result.output) as { nextOffset?: unknown; totalChars?: unknown; sourceTruncated?: unknown }
+        truncated = parsed.sourceTruncated === true
         nextOffset = Number.isInteger(parsed.nextOffset) ? Number(parsed.nextOffset) : null
         totalChars = typeof parsed.totalChars === 'number' && Number.isFinite(parsed.totalChars)
           ? parsed.totalChars
@@ -7523,7 +8482,7 @@ class ChatView extends ItemView {
       }
       this.pendingVaultTask = markVaultBatchRead(
         this.pendingVaultTask,
-        { snapshot, nextOffset, totalChars },
+        { snapshot, nextOffset, totalChars, truncated },
         now,
       )
     }
@@ -7709,8 +8668,14 @@ class ChatView extends ItemView {
         }
       : {}
     const webSearchNativeRouting = requiresWebSearchNativeRouting(input.question)
+    // 文件引擎的请求带不了电脑里的表格；这一轮有表格就走能带上它的原通道。
+    const hasComputerUploads = Boolean(input.scene && input.authorizedContent?.items.length)
+    if (hasComputerUploads && webSearchNativeRouting) {
+      new Notice('联网查资料的这一轮带不上电脑里的表格，AI 看不到它。请先把表格放进笔记库，再用 📎 选它。', 9000)
+    }
     const nativeAvailable = Boolean(input.resumeQuestion) || Boolean(input.localSkillContext) || webSearchNativeRouting || (
       input.vaultAccess &&
+      !hasComputerUploads &&
       !input.localSkill &&
       !input.localSkillContext &&
       !input.noteEdit &&
@@ -7727,11 +8692,15 @@ class ChatView extends ItemView {
     // 抽成闭包函数：词表命中的快路径与「模型自主切换标记」（0.7.52）共用同一引擎。
     const runNativeChannel = async (): Promise<string | null> => {
       try {
+        if (input.localSkill && input.localSkillContext) ledger.addRequest({ noteContext: input.noteContext })
         if (recoverableNative) journal ??= createJournal()
         if (journal && resumingNative) {
           for (const snapshot of journal.snapshots) {
             sources.push({ sourceId: 'resumed', filename: snapshot.path.split('/').at(-1) ?? snapshot.path, path: snapshot.path, kind: 'read' })
             verifiedWritePaths.add(snapshot.path)
+          }
+          for (const [path, read] of Object.entries(journal.reads)) {
+            ledger.addRange(path, 0, read.nextOffset ?? read.truncatedAt ?? read.totalChars, read.totalChars, read.truncatedAt !== undefined)
           }
         }
         const nativeLimit = recoverableNative ? 120 : maxRounds
@@ -7774,6 +8743,7 @@ class ChatView extends ItemView {
               batchCheckpoint: batchCheckpointForApi(),
             }),
             ...nativeLocalSkillRequest,
+            ...(sceneRequest ? { scene: sceneRequest } : {}),
           }
           if (journal) {
             requestBody.vaultAccess = true
@@ -7878,6 +8848,7 @@ class ChatView extends ItemView {
                 const executed = await this.plugin.vaultAgent.executeCalls(
                   freshCalls,
                   input.localSkillContext,
+                  this.vaultAccess,
                 )
                 executedResults.push(...executed.results)
                 for (const call of freshCalls) {
@@ -8106,7 +9077,7 @@ class ChatView extends ItemView {
               if (!callId) throw new Error('native: missing callId')
               calls.push({ id: callId, name, arguments: args })
             }
-            const limitedCalls = limitVaultAgentToolCalls(calls)
+            const limitedCalls = limitVaultAgentToolCalls(resolveSceneCalls(calls))
             // Web Search 授权本身不等于 Vault 授权。外部研究任务可以进入原生通道，
             // 但若本轮未开放 Vault，任何本机读取调用都只返回拒绝结果，绝不执行。
             if (!input.vaultAccess && calls.length > 0) {
@@ -8156,7 +9127,8 @@ class ChatView extends ItemView {
               seenVaultReadCallSignatures.add(signature)
               freshCalls.push(call)
             }
-            const executed = await this.plugin.vaultAgent.executeCalls(freshCalls, undefined)
+            const executed = await this.plugin.vaultAgent.executeCalls(freshCalls, undefined, this.vaultAccess)
+            ledger.absorb(executed.results)
             noProgressSteps = executed.results.some(item => item.ok) ? 0 : noProgressSteps + 1
             if (journal && noProgressSteps >= 3) throw new Error('连续三步未能读取新资料，已保留进度。请核对资料路径或说明需要调整的范围')
             executed.results.push(...duplicateResults, ...limitedCalls.deferredResults)
@@ -8357,6 +9329,32 @@ class ChatView extends ItemView {
         }
       }
     }
+    let streamedSceneText = ''
+    /** 没连上返回 false，由调用处改用一次性请求；业务错误直接抛给用户。 */
+    const streamSceneRound = async (
+      request: NonNullable<Parameters<ChatView['sendStreaming']>[7]>,
+    ): Promise<boolean> => {
+      let streamed: Awaited<ReturnType<ChatView['sendStreaming']>>
+      try {
+        streamed = await this.sendStreaming(
+          input.noteContext, input.authorizedContent, undefined, undefined, [], false, false,
+          request, undefined, contextModeNow(), input.signal,
+        )
+      } catch (error) {
+        if (isAbortError(error) || input.signal?.aborted) throw error
+        if (error instanceof Error && error.message === 'empty stream') {
+          streamedSceneText = ''
+          return true
+        }
+        // 只有根本没连上才换一次性请求；已经开始收回答再断，自动重发会重复生成。
+        if (isChatConnectionFailure(error)) return false
+        throw new Error('网络在回答途中断开了，这条没有收完整。请重新发送一次。')
+      }
+      if (streamed.kind === 'bizError') throw new Error(streamed.message)
+      streamedSceneText = streamed.text
+      return true
+    }
+    const turnId = uid()
     for (let round = 0; round < maxRounds; round++) {
       throwIfAborted(input.signal)
       if (round > 0) {
@@ -8380,6 +9378,8 @@ class ChatView extends ItemView {
                           : '拒绝「稍后处理」，要求当场完成'
                         : pendingRetryReason === 'stalled_write_flow'
                           ? '改档案必须先读原文，已退回重做'
+                          : pendingRetryReason === 'scene_unread'
+                            ? '还没读到那份文件，让 AI 先读再答'
                           : '要求补齐缺失信息后再收尾'
             }`,
             `${batchMode ? '批量任务 ' : ''}第 ${round + 1}/${maxRounds} 轮 · ${continuationActivity}`,
@@ -8397,8 +9397,13 @@ class ChatView extends ItemView {
         canRequestTools: round < maxRounds - 1 && !toolBudgetExhausted,
         retryReason: pendingRetryReason,
         toolResults,
+        scene: chatSceneRequest,
+        // 同一问的几步带同一个编号，后端合起来算一问；批量任务照旧按步算。
+        ...(input.scene && !batchMode ? { turnId } : {}),
         // v0.7.35+：跨轮任务状态只传目标与阶段元数据；正文和片段绝不进请求。
-        pendingTask: this.pendingVaultTask
+        // 普通问答读完一份就够了：带上进度，后端会说成“目标档案还没读”，AI 就会再去搜一轮。
+        pendingTask: this.pendingVaultTask && !(input.scene && !batchMode && !taskContinuation &&
+          this.pendingVaultTask.intent !== 'organize' && !this.pendingVaultTask.batch)
           ? {
               goal: this.pendingVaultTask.goal,
               stage: this.pendingVaultTask.stage,
@@ -8412,7 +9417,7 @@ class ChatView extends ItemView {
       }
       if (round === 0 && input.forceCloudToolsTurn) {
         this.activityStep('☁️ 已确认创建跟进任务，直接写入任务清单', '正在创建跟进任务…')
-        const data = await this.plugin.api('/api/plugin/v1/chat', {
+        const data = await this.postChat({
           method: 'POST',
           signal: input.signal,
           body: {
@@ -8425,7 +9430,7 @@ class ChatView extends ItemView {
             noteEdit: input.noteEdit,
             noteImageIntent: input.noteImageIntent,
             vaultAgent: { ...vaultAgentRequest, cloudToolsTurn: true },
-            contextMode: input.contextMode,
+            contextMode: contextModeNow(),
           },
         })
         const cloudText = typeof data.text === 'string' ? data.text.trim() : ''
@@ -8478,13 +9483,20 @@ class ChatView extends ItemView {
           input.noteImageIntent,
           vaultAgentRequest,
           undefined,
-          input.contextMode,
+          contextModeNow(),
           input.signal,
-        )
+        ).catch((error: unknown) => {
+          // AI 偶尔回一个空回答：下面会自动再问一次，不把“empty stream”丢给用户。
+          if (input.scene && error instanceof Error && error.message === 'empty stream') return { kind: 'text' as const, text: '' }
+          throw error
+        })
         if (streamed.kind === 'bizError') throw new Error(streamed.message)
         lastText = streamed.text
+      } else if (input.scene && await streamSceneRound(vaultAgentRequest)) {
+        // 读完文件后的回答也边写边显示，不让用户对着空白等。
+        lastText = streamedSceneText
       } else {
-        const data = await this.plugin.api('/api/plugin/v1/chat', {
+        const data = await this.postChat({
           method: 'POST',
           signal: input.signal,
           body: {
@@ -8499,12 +9511,20 @@ class ChatView extends ItemView {
             noteImageIntent: input.noteImageIntent,
             localSkill: input.localSkill,
             vaultAgent: vaultAgentRequest,
-            contextMode: input.contextMode,
+            contextMode: contextModeNow(),
           },
         })
         lastText = typeof data.text === 'string' ? data.text : ''
       }
+      if (input.scene) {
+        lastText = completeBareSceneRead(normalizeVaultMarkers(lastText))
+        if (isBlankAnswer(lastText, input.question)) lastText = ''
+      }
       if (!lastText.trim()) {
+        // 空回答只自动再问一次；还是空的就请用户重问，不一轮轮白跑。
+        if (input.scene && pendingRetryReason === 'empty_response') {
+          throw new Error('AI 这次没有回答出来，请再问一次')
+        }
         if (round >= maxRounds - 1) {
           throw new Error('Vault 工具循环连续没有返回可见内容，请重试')
         }
@@ -8531,7 +9551,7 @@ class ChatView extends ItemView {
           continue
         }
         this.activityStep('☁️ 判定为云端写入（任务清单 / 客户管理）', '正在执行云端写入…')
-        const data = await this.plugin.api('/api/plugin/v1/chat', {
+        const data = await this.postChat({
           method: 'POST',
           signal: input.signal,
           body: {
@@ -8545,7 +9565,7 @@ class ChatView extends ItemView {
             noteImageIntent: input.noteImageIntent,
             localSkill: input.localSkill,
             vaultAgent: { ...vaultAgentRequest, cloudToolsTurn: true },
-            contextMode: input.contextMode,
+            contextMode: contextModeNow(),
           },
         })
         const cloudText = typeof data.text === 'string' ? data.text.trim() : ''
@@ -8622,6 +9642,7 @@ class ChatView extends ItemView {
       // 模型偶尔会在解释文字后再附内部路由标记，导致它超过“纯标记”长度门禁。
       // 即便本轮不切换通道，内部协议也绝不能出现在用户可见回复里。
       lastText = stripVaultInternalTurnMarkers(lastText)
+      if (input.scene) lastText = completeBareSceneRead(resolveSceneRefsInPlanText(lastText, sceneFiles))
       const toolRequest = extractVaultToolCalls(lastText)
       if (lastText.includes('<<<AI_LINZI_ASK_USER>>>')) {
         return { text: lastText, sources, localSkillRunIds }
@@ -8752,6 +9773,7 @@ class ChatView extends ItemView {
               name: 'read_note' as const,
               arguments: { path: operation.path, offset: 0, maxChars: 16_000 },
             })),
+            this.vaultAccess,
           )
           appendToolResults(verification.results)
           sources.push(...verification.sources)
@@ -8803,7 +9825,7 @@ class ChatView extends ItemView {
             continue
           }
           try {
-            await this.plugin.vaultAgent.preflightPlan(plan.plan, input.localSkillContext)
+            await this.plugin.vaultAgent.preflightPlan(plan.plan, input.localSkillContext, this.vaultAccess)
             this.activityStep(
               batchGateResult === 'accept_with_unread'
                 ? `📋 已按读完的内容生成方案，等待你确认（清单另有 ${vaultBatchUnread(this.pendingVaultTask).count} 项未读，已在结果里注明）`
@@ -8859,10 +9881,36 @@ class ChatView extends ItemView {
           continue
         }
         if (intent === 'answer' || intent === 'auto') {
-          const retryReason =
+          // 只说“我先看一下”就停下的：整段都是这句最多提醒两次，只是收尾这样说提醒一次。
+          // 上一问在库里找到过资料，这一问却一份都没查。
+          const foundBefore = Boolean(sceneRequest?.foundElsewhere || sceneRequest?.alsoElsewhere)
+          const errandLimit = !input.scene ? 0
+            : isOnlyFileErrand(lastText) ? 2
+            : endsWithFileErrand(lastText) || isPromisedListOnly(lastText) ||
+              (foundBefore && toolResults.length === 0 && asksUserForContent(lastText)) ? 1 : 0
+          const flagged =
             vaultAutoAnswerRetryReason(lastText, toolResults.length > 0) ??
-            vaultAnswerRetryReason(input.question, lastText)
-          if (retryReason) {
+            vaultAnswerRetryReason(input.question, lastText) ??
+            (errandReminders < errandLimit && round < maxRounds - 1 ? 'deferred_answer' as const : undefined)
+          if (errandLimit > 0) errandReminders += 1
+          // AI 老实说“没看到这部分内容”的，催过两次还是这样就照原话给用户看，不再重试到报错。
+          // “我先统计一下”这类只许诺不做的、以及改文件的任务都不放松。
+          const deferredEnough = Boolean(input.scene) && !mutationAsk && !batchMode && !taskContinuation &&
+            flagged === 'deferred_answer' && deferredReminders >= 2 && admitsMissingContent(lastText)
+          if (flagged === 'deferred_answer') deferredReminders += 1
+          // “一共讲了哪几件事”只提醒一次，再问也是同一个答案，反复重试只会白等、最后报错。
+          // 明确在数东西的、或者始终没给数字的不放松，仍然报错，不能让空回答当成统计结果。
+          const retryReason = flagged === 'missing_count' && countReminded &&
+            !isExplicitCountQuestion(input.question) && answerHasNumber(lastText)
+            ? undefined
+            : deferredEnough ? undefined : flagged
+          if (retryReason === 'missing_count') countReminded = true
+          // 只是没读却说读过：提醒一次就够，再犯就如实标明，不让它反复重试。
+          sceneClaimUnfixed = Boolean(
+            input.scene && !mutationAsk && retryReason === 'missing_tool_use' && sceneReminded,
+          )
+          if (retryReason && !sceneClaimUnfixed) {
+            if (input.scene && retryReason === 'missing_tool_use') sceneReminded = true
             if (round >= maxRounds - 1) {
               throw new Error(
                 retryReason === 'deferred_answer'
@@ -8879,8 +9927,40 @@ class ChatView extends ItemView {
                           : 'AI 没有在安全轮次内生成可执行的 Vault 方案，请缩小范围后重试',
               )
             }
-            pendingRetryReason = retryReason
+            // 说要看手边那份、却一份都没读：直接要它去读，比笼统地催“别拖延”管用。说要去全库找的不算。
+            // 要的是库里另外找到的那份时也不算，不然会被引去读打开的这篇。
+            const unreadErrand = retryReason === 'deferred_answer' && errandLimit > 0 && !foundBefore &&
+              sceneFiles.length > 0 && toolResults.length === 0 && !/搜|找|查|库|所有|全部/u.test(lastText)
+            if (unreadErrand) sceneReminded = true
+            pendingRetryReason = unreadErrand ? 'scene_unread' : retryReason
             continue
+          }
+        }
+        if (input.scene && !plan.plan) {
+          const known = new Set([...ledger.deliveredPaths(), ...this.pathsReadInConversation()])
+          const claimed = findUnreadSceneClaim({
+            answer: lastText,
+            files: sceneFiles,
+            // 中途改过名的：AI 说的还是原来的名字，读没读过按新路径查。
+            knownPaths: new Set([...known, ...sceneFiles.map((file) => normalizeScenePath(file.path))
+              .filter((path) => known.has(normalizeScenePath(ledger.currentPath(path))))]),
+          })
+          const current = sceneFiles.find((file) => file.role === 'current')
+          // 用户点名问当前这篇、AI 却一份都没读：同样提醒一次，读不读仍由它判断。
+          const skippedCurrent = current && known.size === 0 && !ledger.usedSearch() &&
+            namesCurrentNote(input.question) &&
+            resolveCurrentNoteReference(input.question, false) !== 'none'
+          if ((claimed || skippedCurrent) && !sceneReminded && round < maxRounds - 1 && !toolBudgetExhausted) {
+            sceneReminded = true
+            pendingRetryReason = 'scene_unread'
+            continue
+          }
+          if (claimed) {
+            lastText = `${lastText.trim()}\n\n> 这次其实没有读到《${claimed.title}》，上面的内容没有依据它的原文。`
+          } else if (sceneClaimUnfixed) {
+            lastText = `${lastText.trim()}\n\n> ${ledger.deliveredAnything()
+              ? '这次只读了文件，没有真的改动任何文件。'
+              : '这次没有真的读取或改动任何文件，上面的内容没有依据文件原文。'}`
           }
         }
         // 合法终态：产出通过预检的方案卡 → 任务停在 previewed 等用户确认；
@@ -8921,7 +10001,7 @@ class ChatView extends ItemView {
             // 整理类任务以「缺信息反问」等只读方式合法收尾：保留任务与已探明的
             // 候选/来源（30 分钟过期兜底），用户下一句「全部整理/继续」由承接机制
             // 补齐 intent 与上下文。此前这里无条件清空，导致续跑轮失忆、空承诺
-            // 循环（阿正 No.153 案，工单第七节 08-18 追记）。
+            // 循环（2026-08-18 用户反馈）。
           } else {
             if (this.pendingVaultTask) {
               this.vaultBatchToolResults.delete(this.pendingVaultTask.id)
@@ -8968,7 +10048,12 @@ class ChatView extends ItemView {
       }
       const namespacedCalls = namespaceVaultToolCalls(toolRequest.calls, round)
       const actionCalls = namespacedCalls.filter((call) => call.name === 'propose_skill_action')
-      const readCalls = namespacedCalls.filter((call) => call.name !== 'propose_skill_action')
+      const readCalls = resolveSceneCalls(
+        namespacedCalls.filter((call) => call.name !== 'propose_skill_action'),
+      ).map((call) => call.name === 'read_note' && sceneFiles.some((file) => file.path === call.arguments.path)
+        // 手边文件每次都从头读到底，翻页参数不参与“是否重复读”的判断。
+        ? { ...call, arguments: { path: call.arguments.path } }
+        : call)
       if (actionCalls.length > 0 && !input.localSkillContext) {
         throw new Error('本轮没有正在执行的 Skill，不能运行本地动作')
       }
@@ -9085,10 +10170,7 @@ class ChatView extends ItemView {
         seenVaultReadCallSignatures.add(signature)
         freshReadCalls.push(call)
       }
-      const executed = await this.plugin.vaultAgent.executeCalls(
-        freshReadCalls,
-        input.localSkillContext,
-      )
+      const executed = await executeVaultReads(freshReadCalls)
       executed.results.push(...duplicateResults)
       // 官方经营周报不再把分页继续交给模型“自觉”完成。
       // 实测 Luna 在拿到第 1 页后会直接出看板，把剩余文档误写成跳过。
@@ -9144,7 +10226,7 @@ class ChatView extends ItemView {
                 offset: nextOffset,
                 charOffset: nextCharOffset,
               },
-            }])
+            }], this.vaultAccess)
             const nextResult = followup.results[0]
             if (!nextResult) break
             executed.results.push(nextResult)
@@ -9154,13 +10236,17 @@ class ChatView extends ItemView {
             page += 1
           }
         }
-        executed.sources = [
-          ...new Map(executed.sources.map((source) => [source.path, source])).values(),
-        ]
+        executed.sources = input.scene
+          ? keepStrongestSources(executed.sources)
+          : [...new Map(executed.sources.map((source) => [source.path, source])).values()]
       }
       // 用户可见的真实进度：每个动作实时滚动进对话区活动流(0.7.53)。
       for (const call of readCalls) {
-        const result = executed.results.find((item) => item.callId === call.id)
+        // 手边文件一次交回好几页，进度以最后一页为准。
+        const pagePrefix = `${call.id.slice(0, 58)}-p`
+        const result = (input.scene
+          ? executed.results.filter((item) => item.callId.startsWith(pagePrefix)).at(-1)
+          : undefined) ?? executed.results.find((item) => item.callId === call.id)
         if (freshReadCalls.some((fresh) => fresh.id === call.id)) {
           checkpointBatchTool(
             call,
@@ -9277,6 +10363,7 @@ class ChatView extends ItemView {
       }
       /** v0.7.35+：云端任务/CRM 工具执行轮标记。 */
       cloudToolsTurn?: boolean
+      scene?: SceneForApi
     },
     skillCreator?: SkillCreatorRequest,
     contextMode?: PluginContextMode,
@@ -9288,6 +10375,8 @@ class ChatView extends ItemView {
     // requestUrl 会缓冲完整响应，无法逐块消费主对话的 SSE 文本流；此处是唯一
     // 有意保留的 Fetch 调用，目标域名已在 README 的网络访问披露中明确列出。
     // 0.7.128：还没拿到响应头的连接失败（VPN/网络抖动）先自动重连两次，见 chat-connect-retry.ts。
+    this.assertNothingExcluded({ noteContext, authorizedContent, vaultAgent })
+    this.activeTurnLedger?.addRequest({ noteContext, authorizedContent })
     const res = await connectWithRetry(() => window.fetch(`${serverUrl.replace(/\/+$/, '')}/api/plugin/v1/chat`, {
       method: 'POST',
       headers: {
@@ -9295,7 +10384,7 @@ class ChatView extends ItemView {
         'Content-Type': 'application/json',
         'X-AI-Linzi-Plugin-Version': this.plugin.manifest.version,
       },
-      body: JSON.stringify({
+      body: JSON.stringify(this.withSceneFields({
         messages: this.messagesForApi(),
         sessionId: this.sessionId,
         localPathContext: this.localPathContext(),
@@ -9314,7 +10403,7 @@ class ChatView extends ItemView {
         vaultAgent,
         skillCreator,
         contextMode,
-      }),
+      })),
       signal,
     }), (ms) => nativeRetryDelay(ms, signal))
     if (!res.ok) {
@@ -9342,7 +10431,9 @@ class ChatView extends ItemView {
         full += decoder.decode(value, { stream: true })
         const patchAt = full.indexOf('<AI_LINZI_NOTE_PATCH>')
         const imageRequestAt = full.indexOf('<<<AI_LINZI_IMAGE_REQUEST>>>')
-        const vaultProtocolAt = vaultAgent ? full.indexOf('<<<') : -1
+        const vaultProtocolAt = !vaultAgent ? -1
+          : this.plugin.aiReadsFilesCached() ? full.search(/<<<|\[\[VAULT_|(?:```(?:json)?\s*)?\{\s*"calls"|(?:```(?:json)?\s*)?\{\s*"path"\s*:\s*"@/)
+          : full.indexOf('<<<')
         const vaultStatus = full.includes('<<<VAULT_ORGANIZE_PLAN>>>')
           ? '正在准备安全确认方案…'
           : '正在本机查找需要的资料…'
@@ -9861,6 +10952,12 @@ class ChatView extends ItemView {
       cls: 'mod-cta',
     })
     executeBtn.onclick = () => {
+      // 卡片出来以后又点了 ×：不能再用旧卡去动那份文件。
+      const denied = this.plugin.vaultAgent.planDeniedPath(plan, this.vaultAccess)
+      if (denied) {
+        new Notice(`《${sceneFileTitle(denied)}》你点过 ×，AI 现在不能动它。要继续，请先把这份文件重新打开。`, 8000)
+        return
+      }
       executeBtn.disabled = true
       void (async () => {
         try {
@@ -10011,6 +11108,7 @@ class ChatView extends ItemView {
           const sourcePath =
             message.consultationWorkflowSourcePath ?? this.recentConsultationWorkflowSourcePath()
           const source = sourcePath ? this.app.vault.getAbstractFileByPath(sourcePath) : null
+          if (sourcePath && this.isExcluded(sourcePath)) throw new Error(EXCLUDED_CURRENT_NOTE_MESSAGE)
           const { runCustomerConsultationBrief } = await import('./customer-consultation-brief')
           const usedPath = await runCustomerConsultationBrief(
             this.plugin,
@@ -10393,7 +11491,12 @@ class ChatView extends ItemView {
     cancel.onclick = () => void this.cancelArticleVideoReview(message)
   }
 
+  private renderHistoryCut(): void {
+    this.listEl.createDiv({ text: '以上对话 AI 不会再看', cls: 'ai-linzi-history-cut' })
+  }
+
   private renderMessages(thinking = false) {
+    this.refreshAuthorizedContentUi()
     this.listEl.empty()
     if (this.messages.length === 0) {
       // 空状态排版规范(2026-07-30 Alina 反馈):标题下所有文字进同一个 body 容器,
@@ -10452,9 +11555,10 @@ class ChatView extends ItemView {
           this.inputEl.value = text
           this.inputEl.focus()
         }
-        addStarter('file-text', '处理当前笔记', '填进输入框，你改完再发', () =>
-          fillInput('总结当前这篇笔记的要点'),
-        )
+        addStarter('file-text', '处理当前笔记', '填进输入框，你改完再发', () => {
+          this.lockStarterNote()
+          fillInput('总结当前这篇笔记的要点')
+        })
         addStarter('search', '在知识库里找资料', '填进输入框，你改完再发', () =>
           fillInput('在我的知识库里找找跟这篇笔记相关的资料'),
         )
@@ -10496,6 +11600,7 @@ class ChatView extends ItemView {
     }
     for (let mi = 0; mi < this.messages.length; mi++) {
       const m = this.messages[mi]
+      if (mi > 0 && this.messages[mi - 1].id === this.historyCutAfterId) this.renderHistoryCut()
       const row = this.listEl.createDiv({
         cls: `ai-linzi-msg ai-linzi-msg-${m.role}`,
       })
@@ -10543,6 +11648,9 @@ class ChatView extends ItemView {
         const cleanText = folderResult.cleanText
         const patch = parseNotePatch(cleanText)
         void MarkdownRenderer.render(this.app, patch?.displayText ?? cleanText, body, '', this)
+        if (m.readReceipt && !m.readReceipt.hidden) {
+          row.createDiv({ text: formatReadReceipt(m.readReceipt), cls: 'ai-linzi-read-receipt' })
+        }
         if (m.articleVideoReview) {
           this.renderArticleVideoReviewCard(row, m)
           continue
@@ -10623,7 +11731,7 @@ class ChatView extends ItemView {
               text: `✅ 一键应用 ${patch.operations.length} 处修改`,
               cls: 'ai-linzi-apply-patch',
             })
-            if (applyBtn) applyBtn.onclick = () => void this.applyPatchToCurrentNote(patch, applyBtn)
+            if (applyBtn) applyBtn.onclick = () => void this.applyPatchToCurrentNote(patch, applyBtn, m)
           }
           for (const suggestion of skillResult.suggestions) {
             const skillBtn = bar?.createEl('button', {
@@ -10646,6 +11754,7 @@ class ChatView extends ItemView {
         body.createDiv({ text, cls: 'ai-linzi-msg-user-text' })
       }
     }
+    if (this.messages.at(-1)?.id === this.historyCutAfterId) this.renderHistoryCut()
     if (this.longDocumentTask) this.renderLongDocumentProgress(this.longDocumentTask)
     if (thinking && !this.longDocumentTask) {
       const row = this.listEl.createDiv({ cls: 'ai-linzi-msg ai-linzi-msg-assistant' })
@@ -10719,6 +11828,10 @@ class ChatView extends ItemView {
       cls: 'ai-linzi-apply-patch',
     })
     button.onclick = async () => {
+      if (this.isExcluded(offer.notePath)) {
+        new Notice(EXCLUDED_CURRENT_NOTE_MESSAGE, 7000)
+        return
+      }
       const target = this.app.vault.getAbstractFileByPath(offer.notePath)
       if (!(target instanceof TFile)) {
         new Notice('原文章已经移动或删除，请打开要修改的文章后重试')
@@ -10838,6 +11951,10 @@ class ChatView extends ItemView {
       new Notice('原笔记已经移动或不存在，无法重新生成')
       return
     }
+    if (this.isExcluded(file.path)) {
+      new Notice(EXCLUDED_CURRENT_NOTE_MESSAGE, 7000)
+      return
+    }
     const notice = new Notice('🎨 正在结合当前文章重新生成候选图…', 0)
     try {
       message.imageResult = await generateArticleIllustrationFromChat(
@@ -10877,6 +11994,7 @@ class ChatView extends ItemView {
     suggestion: PluginSkillSuggestion,
     previousUserText: string,
   ): Promise<void> {
+    if (this.skillBlockedByExclusion(suggestion.actionId)) return
     if (suggestion.actionId === 'illustration' && isArticleIllustrationEditIntent(previousUserText)) {
       await runArticleIllustrationEdit(this.plugin, previousUserText)
       return
@@ -10886,13 +12004,34 @@ class ChatView extends ItemView {
       new Notice(`插件暂不支持「${suggestion.label}」`)
       return
     }
-    await action.fn(this.plugin)
+    await action.fn(this.plugin, this.vaultAccess.isDenied)
   }
 
-  private async applyPatchToCurrentNote(patch: ParsedNotePatch, button: HTMLButtonElement): Promise<void> {
-    const file = this.plugin.rememberCurrentMarkdownFile()
+  private async applyPatchToCurrentNote(
+    patch: ParsedNotePatch,
+    button: HTMLButtonElement,
+    message: WireMessage,
+  ): Promise<void> {
+    // 只改生成这条建议时锁定的那一篇；之后打开了别的笔记，也不能改到别处去。
+    const lockedPath = selectLockedConversationSource(message.vaultSources ?? [])
+    const locked = lockedPath ? this.app.vault.getAbstractFileByPath(lockedPath) : undefined
+    if (lockedPath && !(locked instanceof TFile)) {
+      new Notice(`这条建议针对的《${sceneFileTitle(lockedPath)}》已经移动或删除，没有改动任何文件。`, 7000)
+      return
+    }
+    const file = locked instanceof TFile ? locked : this.plugin.rememberCurrentMarkdownFile()
     if (!file) {
       new Notice('没有找到当前打开的笔记')
+      return
+    }
+    // 从云端取回的旧对话没记下是哪一篇：两篇用同一个模板时，会改到别的客户那里。
+    if (!lockedPath && !(await confirmAction(this.app, {
+      title: '确认要改哪一篇',
+      message: `这条建议没有记下当时针对的是哪一篇。要改的是现在打开的《${sceneFileTitle(file.path)}》吗？\n\n${file.path}`,
+      confirmLabel: '就改这一篇',
+    }))) return
+    if (this.isExcluded(file.path)) {
+      new Notice(EXCLUDED_CURRENT_NOTE_MESSAGE, 7000)
       return
     }
     const originalLabel = button.textContent ?? '一键应用修改'

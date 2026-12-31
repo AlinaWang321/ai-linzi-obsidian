@@ -216,6 +216,102 @@ assert.equal(
   core.vaultAnswerRetryReason('合伙人的私教咨询有多少场', '我找到了相关记录。'),
   'missing_count',
 )
+// 问价钱、人数不是在数文件，不逼着写“几份几场”。
+for (const [question, answer] of [
+  ['只看附件，告诉我季度陪跑多少钱', '季度陪跑是 3980 元。'],
+  ['价格表里入门课是多少？', '入门课 199。'],
+  ['私教多少钱', '价格表里没有写。'],
+  ['现在有多少人报名', '目前 27 人。'],
+  ['两个套餐合计多少钱', '合计 4179 元。'],
+  ['入门课多少', '199。'],
+  ['这门课要上多少天', '21 天。'],
+  ['有多少人报名，一共收了多少钱', '27 人，共 3980 元。'],
+]) assert.equal(core.vaultAnswerRetryReason(question, answer), undefined, question)
+// 明确在数东西的，保护和 0.7.131 一样：只答钱、拿日期顶替、没答，都算没答。
+for (const [question, answer] of [
+  ['本月咨询几场，合计多少钱？', '合计 3980 元。'],
+  ['统计本月咨询场次，一共收了多少钱', '一共收了 3980 元。'],
+  ['这个月私教做了几次，一共多少钱', '一共 3980 元。'],
+  ['上月咨询了多少场？', '我找到了相关记录。'],
+  ['那上个月做了几次', '找到了相关记录。'],
+  ['这个月写了几篇文章', '12 月的文章都在草稿箱。'],
+  ['这个月写了多少文章？', '12 月。'],
+  ['上个月有多少订单，一共收了多少钱？', '一共收了 3980 元。'],
+  ['我的库里有多少文件', '我找到了相关文件。'],
+  ['咨询有多少', '我找到了相关记录。'],
+  ['咨询做了多少，一共收了多少钱？', '一共收了 3980 元。'],
+]) {
+  assert.equal(core.vaultAnswerRetryReason(question, answer), 'missing_count', question)
+  assert.equal(core.isExplicitCountQuestion(question), true, question)
+}
+assert.equal(core.vaultAnswerRetryReason('本月咨询几场，合计多少钱？', '一共 5 场，合计 3980 元。'), undefined)
+assert.equal(core.vaultAnswerRetryReason('李老师的续费率是多少', '三成左右。'), undefined)
+// 不是在数文件的，也得真有数字；一直没给数字就一直算没答。
+for (const question of ['订单一共有多少？', '发文总数是多少？', '还剩多少名额？', '季度陪跑多少钱', '一共成交了几单？', '总共录了几期播客？', '合计有几笔退款？']) {
+  assert.equal(core.vaultAnswerRetryReason(question, '我找到了相关记录。'), 'missing_count', question)
+  assert.equal(core.answerHasNumber('我找到了相关记录，可以再看一下。'), false)
+}
+assert.equal(core.answerHasNumber('订单主要来自第三方平台。'), false)
+assert.equal(core.vaultAnswerRetryReason('订单一共有多少？', '如果没记错，主要是老客户下单。'), 'missing_count')
+for (const answer of ['3980 元', '大约三成', '二十七人']) assert.equal(core.answerHasNumber(answer), true, answer)
+for (const question of ['私教多少钱', '这份附件一共讲了哪几件事']) assert.equal(core.isExplicitCountQuestion(question), false, question)
+// 最后一句只说要去看文件，后面什么都没有。
+for (const answer of [
+  '我先看一下你附上的课程大纲。', '我现在打开这份笔记看看。', '好的，我先看看附件。', '我把两份附件都读一下。'.replace('我把', '我先把'),
+  '我会结合当前笔记《陈老师咨询》里提到的情况来具体分析。先读这篇笔记。',
+  '我会结合她的档案给你两条建议。先查找并读取她的档案。', '要准确对比，还需要读到陈老师那篇。先在笔记里查找它。',
+  '目前没找到。\n再查一下库里其他以“老师”称呼的记录，看看是不是别的名字。',
+  '小禾，我这边还不能确定你刚才说的“课程大纲”对应哪份资料。先帮你查一下课程大纲相关内容。',
+]) assert.ok(core.endsWithFileErrand(answer), answer)
+for (const answer of [
+  '我建议先看看第二周的试听课。', '先看第三份附件。', '先读这份资料，再约第二次沟通。', '我会先从老客户问起。先看这份名单里你最熟的三位。', '我会先抓续费。先看这周到期的客户。', '我先打开了附件，第二周缺少作业。', '先打开笔记，再按 Ctrl+F。', '可以按月退款。需要我再查一下原文吗？',
+  '先把客户预算问清楚，再报价。', '先整理客户资料，再约第二次沟通。', '你可以先打开这份文件看第二段。', '读完这份笔记，我的判断是先涨价。',
+  '先在笔记里查找它。结果是没有。', '我先说结论：这份大纲整体看下来缺作业。', '大纲一共四周，先定位后内容。', '这份附件讲的是定价，建议你先看看第三条。',
+  '我先看一下附件。\n大纲一共六节，缺作业。', '你把大纲发我。我再帮你看。', '先帮你理一下思路，先试卖再涨价。', '先帮你找三个切入点。', '先帮你查一下：课程大纲共六节。', '我先帮您看一下课程安排。',
+]) {
+  assert.equal(core.endsWithFileErrand(answer), false, answer)
+}
+for (const [text, paths] of [
+  ['{"path":"@2"}', ['@2']], ['```json\n{ "path": "@1" }\n```', ['@1']], ['{"path":"@1"}\n{"path":"@3"}', ['@1', '@3']],
+  ['{"path":"@1","offset":0,"maxChars":12000}', ['@1']], ['我先看一下附件。\n{"path":"@2"}', ['@2']], ['我先看一下附件。{"path":"@2"}', ['@2']],
+  ['{"calls":[{"id":"read-chen","name":"read_note","arguments":{"path":"@2"}}]}\n', ['@2']],
+  ['我先看一下陈老师那篇。\n```json\n{"calls":[{"id":"a","name":"read_note","arguments":{"path":"@2"}}]}\n```', ['@2']],
+]) assert.deepEqual(core.extractVaultToolCalls(core.completeBareSceneRead(text)).calls.map((call) => call.arguments.path), paths, text)
+for (const text of ['', '{"path":"客户/甲.md"}', '格式是 {"path":"@1"}', '照抄如下：{"path":"@1"}', '{"path":"@1"}\n季度陪跑 3980 元。', '{"title":"@1"}', '```json\n```',
+  '{"path":"@1","title":"甲"}', '{"calls":[{"name":"send_mail"}]}', '{"calls":[]}', '示例：{"calls":[{"name":"read_note"}]} 这样写就行。', '请求的写法：\n{"calls":[{"name":"read_note"}]}']) {
+  assert.equal(core.completeBareSceneRead(text), text, text)
+}
+for (const answer of [
+  '我先看一下陈老师这份咨询记录，再帮你抓他最核心的卡点。', '我先看一下你发的附件内容。你问的是《课程大纲》这份，对吗？',
+  '小禾，我先找陈老师对应的档案，结合咨询记录一起具体分析。', '我先把《陈老师咨询》读完，再给你提炼重点。', '好的，我现在打开这篇看看。', '我先看一下附件。', '我先翻一下所有笔记。',
+  '我先看这篇，再结合陈老师的具体情况给你定价建议。', '我先把陈老师那篇看完整，再给你两条贴着她情况的建议。', '我先查一下陈老师的档案，确保这两条建议贴合她的情况。',
+  '我先在库里搜一下“李老师”，找到相关资料后再告诉你他主要做什么。', '我先搜一下库里的记录，稍等。', '我先完整看一遍，再帮你找出反复出现的那句话。需要读一下当前这份逐字稿。', '我先查一下有没有李老师的档案，查到就告诉你。',
+  '我先把那门课的大纲找出来，再告诉你第一节讲什么。', '我先找一下课程大纲。',
+  '我先把大纲找出来，再告诉你第一节讲了什么。', '我先把大纲找出来，再告诉你第1节讲什么。', '小禾，我去核对一下课程大纲，免得只凭“六节”这个数量猜第一节内容。',
+]) assert.ok(core.isOnlyFileErrand(answer), answer)
+// 上一问刚找到过资料，这一问却让用户贴过来、问是哪份（另由 main.ts 确认这一问什么都没查）。
+for (const answer of [
+  '小禾，我这边还不确定你指的是哪门课。你刚才问的那份「课程大纲」是哪一门？说一下课程名，我再帮你看第一节讲什么。',
+  '小禾，我现在看不到这门课的具体大纲，没法确认第一节讲什么。把课程大纲贴过来，我就能直接告诉你。',
+  '我这边还缺刚才那位老师的具体资料，不能凭空判断。你说的是陈老师吗？如果是，我再去查她的咨询内容。',
+  '我现在只看到大纲一共 6 节，还没看到第一节的具体内容。你把课程大纲贴过来，我就能帮你确认。',
+]) assert.ok(core.asksUserForContent(answer), answer)
+for (const answer of [
+  '李老师的社群续费率是三成。', '她最担心涨价后没人买，建议先小范围试卖。', '李老师您好，方便的话把上次的记录发给我。', '可以先发一条朋友圈试试反应。',
+  '我不确定你指的是哪门，是入门课还是进阶课？', '请把这周的作业发给我，周五前都可以。',
+  `没有列出第一节的内容。${'先看需求，再看报价。'.repeat(20)}`,
+]) assert.equal(core.asksUserForContent(answer), false, answer)
+assert.ok(core.admitsMissingContent('我还没看到第一节的具体内容。'))
+for (const answer of ['我先统计一下，再告诉你。', '还没看到复盘的内容，我先读一下再追加。', '我再查一下第一节的内容。', '我来把这段追加到复盘里。'])
+  assert.equal(core.admitsMissingContent(answer), false, answer)
+for (const answer of [
+  '我先看了大纲，第二周缺作业。', '我来看，这份大纲缺作业。', '我先说结论：缺作业。', '我先看价格：季度 3980 元。', '我看好你这个方向。',
+  '我先看一下附件。大纲一共六节，缺作业。', '我先看一下附件。\n大纲一共六节，缺作业。', '我来读一下这句：写得很顺。', '我先说说我的看法，第一种更合适。', '我先看看这个问题，核心是定价太低。', '我先帮你找一个切入点，从朋友圈开始。',
+  '我先解读一下，这句话是在试探价格。', '我先建议你看看第二周的试听课。', '附件我先不看，今天想聊什么？', '小禾，我先讲讲怎么看客户犹豫，别急着降价。', '我先看一下附件\n大纲一共六节，缺作业',
+  '我先看一下这句话，有结果比过程更重要。', '我先看这份表。需要看的是续费率，单看续费人数没意义。', '我先看这份表，拿到报价后就不回复的人最多。', '我先看这一步，找到愿意付费的人更要紧。', '你可以先打开这份文件看第二段。', '先把客户预算问清楚，再报价。', '陈老师做瑜伽，想改成季度陪跑。', '我先看好这个方向，大胆试。',
+  '李老师，我先把上次的记录找出来，再跟您约时间。', '我会先把老客户找出来，再约他们聊。', '我先把卖点找出来，再写文案：季度陪跑更省心。', '先找出最想解决的问题，再定价格。', '我先看了第1节，讲了什么是定位。',
+  `我先看一下附件。${'大纲一共六节，每节都缺作业和产出。'.repeat(6)}`,
+]) assert.equal(core.isOnlyFileErrand(answer), false, answer)
 assert.equal(
   core.vaultAnswerRetryReason('合伙人的私教咨询有多少场', '共 274 场，统计到 2026 年 8 月 12 日。'),
   undefined,
@@ -491,12 +587,12 @@ assert.match(
 )
 assert.match(
   mainSource,
-  /seenVaultReadCallSignatures[\s\S]*vaultToolCallSignature\(call\)[\s\S]*executeCalls\(freshCalls, undefined\)/,
+  /seenVaultReadCallSignatures[\s\S]*vaultToolCallSignature\(call\)[\s\S]*executeCalls\(freshCalls, undefined, this\.vaultAccess\)/,
   '原生文件引擎必须缓存同任务内相同参数的只读调用，避免回退前反复读同一文件',
 )
 assert.match(
   mainSource,
-  /freshReadCalls[\s\S]*vaultToolCallSignature\(call\)[\s\S]*executeCalls\([\s\S]*freshReadCalls/,
+  /freshReadCalls[\s\S]*vaultToolCallSignature\(call\)[\s\S]*executeVaultReads\(freshReadCalls\)/,
   '兼容通道必须复用同一份判重状态，跨通道重复读取不能再次执行',
 )
 assert.match(
@@ -847,5 +943,17 @@ assert.equal(actionProposal.calls[0].name, 'propose_skill_action')
   assert.ok(failure.output.includes('源文件不存在：01_Raw/x.pdf'))
   assert.ok(failure.output.includes('list_folder'))
 }
+
+for (const text of ['[[?]]', '……', '\n', '？']) assert.equal(core.isBlankAnswer(text), true, text)
+assert.equal(core.isBlankAnswer('{"?":"No"}', '第一步做什么'), true)
+assert.equal(core.isBlankAnswer('```json\n{"?":"No"}\n```', '第一步做什么'), true)
+assert.equal(core.isBlankAnswer('{"价格":"3980"}', '用 JSON 给我价格'), false)
+assert.equal(core.isBlankAnswer('{"operations":[{"type":"move"}]}', '整理一下'), false)
+for (const text of ['好', '👍', '✓', '√', '3', 'OK', '**三成**']) assert.equal(core.isBlankAnswer(text), false, text)
+// 真 AI 出过的：标记的括号写成 Obsidian 双链的样子，整段指令被当成回答显示出来。
+const bracketed = core.normalizeVaultMarkers('[[VAULT_TOOL_CALLS]]\n{"calls":[{"id":"a","name":"read_note","arguments":{"path":"@2"}}]}\n[[VAULT_TOOL_CALLS_END]]')
+assert.equal(core.extractVaultToolCalls(bracketed).calls[0]?.arguments.path, '@2')
+assert.equal(core.extractVaultToolCalls(bracketed).cleanText, '')
+assert.equal(core.normalizeVaultMarkers('参考 [[陈老师咨询]] 和 [[VAULT 使用说明]]'), '参考 [[陈老师咨询]] 和 [[VAULT 使用说明]]')
 
 console.log('vault agent protocol tests passed')

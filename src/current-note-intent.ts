@@ -59,6 +59,19 @@ export interface ConversationVaultSource {
   kind?: 'current-note' | 'search' | 'read' | 'batch-read'
 }
 
+const SOURCE_RANK = { 'current-note': 3, read: 2, 'batch-read': 1, search: 0 } as const
+
+/** 同一份文件既读过又被搜到时，留“读过”的那条，否则下一轮不知道“上一篇”是哪篇。 */
+export function keepStrongestSources<T extends ConversationVaultSource>(sources: T[]): T[] {
+  const byPath = new Map<string, T>()
+  const rank = (source: T) => SOURCE_RANK[source.kind ?? 'search']
+  for (const source of sources) {
+    const known = byPath.get(source.path)
+    if (!known || rank(source) >= rank(known)) byPath.set(source.path, source)
+  }
+  return [...byPath.values()]
+}
+
 /**
  * 延续对话只锁定高置信来源：显式当前笔记，或本轮唯一一份被 read_note
  * 真正读取的正文。搜索候选和批量读取永远不能偷偷变成下一轮的“这篇文章”。
@@ -177,4 +190,17 @@ export function resolveCurrentNoteReference(
 export function shouldSearchVaultBeyondCurrentNote(text: string): boolean {
   const normalized = text.normalize('NFKC').replace(/\s+/g, '')
   return BROADER_VAULT_SCOPE.test(normalized) && BROADER_VAULT_ACTION.test(normalized)
+}
+
+const NOTE_OBJECT =
+  /(?:当前|这篇|这份|这个|正在打开的|刚打开的|我打开的|屏幕上的).{0,8}(?:笔记|文档|文件|文章|逐字稿|稿子|内容|记录|会议|周报|日报|复盘)/u
+const PASTED_TEXT_MIN_CHARS = 800
+
+/**
+ * 明确点名“当前这篇笔记”。“这段文字”和贴了一大段内容的消息不算：那多半是
+ * 在说用户自己贴的文字，交给 AI 结合手边文件清单判断。
+ */
+export function namesCurrentNote(text: string): boolean {
+  const normalized = text.normalize('NFKC').replace(/\s+/g, '')
+  return normalized.length <= PASTED_TEXT_MIN_CHARS && NOTE_OBJECT.test(normalized)
 }

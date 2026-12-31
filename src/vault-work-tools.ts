@@ -11,7 +11,7 @@ export function safeWorkPath(value: unknown): string {
   return path
 }
 export function recordWorkRead(journal: VaultRunJournal, path: string, output: string) {
-  const data = JSON.parse(output) as { offset?: number; nextOffset?: number | null; totalChars?: number; text?: string; content?: string; truncated?: boolean }
+  const data = JSON.parse(output) as { offset?: number; nextOffset?: number | null; totalChars?: number; text?: string; content?: string; truncated?: boolean; sourceTruncated?: boolean }
   if (!Number.isFinite(data.totalChars) || data.nextOffset === undefined) return
   const start = data.offset ?? 0
   const old = journal.reads[path]
@@ -19,7 +19,13 @@ export function recordWorkRead(journal: VaultRunJournal, path: string, output: s
   if (start > covered) return // Reading the last page alone is not reading the entire file.
   const end = data.nextOffset === null ? data.totalChars! : data.nextOffset
   const next = Math.max(covered, end)
-  journal.reads[path] = { nextOffset: next >= data.totalChars! ? null : next, totalChars: data.totalChars! }
+  const readTo = start + (data.text ?? data.content ?? '').length
+  const truncatedAt = data.nextOffset === null && data.sourceTruncated ? readTo : old?.truncatedAt
+  journal.reads[path] = {
+    nextOffset: next >= data.totalChars! ? null : next,
+    totalChars: data.totalChars!,
+    ...(truncatedAt !== undefined ? { truncatedAt } : {}),
+  }
 }
 export function runVaultWorkTool(journal: VaultRunJournal, name: string, args: Record<string, unknown>,
   exists: (path: string) => boolean): { output: string; plan?: string; compact?: boolean } {

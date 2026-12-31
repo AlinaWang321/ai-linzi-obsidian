@@ -42,6 +42,11 @@ import {
   type WeeklyBusinessScanState,
 } from './weekly-business-cache'
 import { buildVaultInventory } from './vault-inventory-core'
+import {
+  EXCLUDED_FILE_TOOL_MESSAGE,
+  type SceneFile,
+  type VaultReadAccess,
+} from './scene-files'
 
 const TOOL_OUTPUT_MAX_CHARS = 18_000
 const RECENT_DOCUMENT_OUTPUT_MAX_CHARS = 180_000
@@ -277,8 +282,109 @@ export class LocalVaultAgent {
     }
   }
 
-  async executeReadCalls(calls: VaultAgentToolCall[]): Promise<VaultAgentExecution> {
-    return this.executeCalls(calls)
+  async executeReadCalls(
+    calls: VaultAgentToolCall[],
+    access?: VaultReadAccess,
+  ): Promise<VaultAgentExecution> {
+    return this.executeCalls(calls, undefined, access)
+  }
+
+  /**
+   * 读用户手边的一份文件：从头连续翻页到读完或到上限，一次把各页都交回去，
+   * AI 不用自己记着翻页。每页都带真实位置，回执按这些位置计算。
+   */
+  async readSceneFile(
+    call: VaultAgentToolCall,
+    file: SceneFile,
+    options: { maxChars: number; access?: VaultReadAccess },
+  ): Promise<VaultAgentExecution> {
+    const failed = (output: string): VaultAgentExecution => ({
+      results: [{ callId: call.id, name: 'read_note', ok: false, output }],
+      sources: [],
+    })
+    if (options.access?.isDenied(file.path)) return failed(EXCLUDED_FILE_TOOL_MESSAGE)
+    if (this.protected(file.path)) return failed('该文件属于插件保护范围，不能读取')
+    const item = this.app.vault.getAbstractFileByPath(file.path)
+    if (!(item instanceof TFile) || !isLocalSearchExtension(item.extension)) {
+      return failed(`《${file.title}》已经移动、改名或删除，这次没有读到。请如实告诉用户，不要改读别的文件。`)
+    }
+    let text: string
+    let total: number
+    let sourceTruncated = false
+    try {
+      if (item.extension.toLocaleLowerCase() === 'md') {
+        const raw = await this.app.vault.cachedRead(item)
+        total = raw.length
+        text = raw.slice(0, options.maxChars)
+        sourceTruncated = raw.length > text.length
+      } else {
+        // 其他格式沿用本机解析，单篇 12 万字的读取上限不变。
+        const parts: string[] = []
+        let offset = 0
+        total = 0
+        for (;;) {
+          const page = await this.search.readPath(file.path, { offset, maxChars: READ_NOTE_MAX_CHARS })
+          parts.push(page.text)
+          total = page.totalChars
+          sourceTruncated ||= page.sourceTruncated === true
+          offset += page.text.length
+          if (page.nextOffset === null || offset >= options.maxChars) break
+        }
+        text = parts.join('').slice(0, options.maxChars)
+        sourceTruncated ||= total > text.length
+      }
+    } catch (error) {
+      return failed(toolText(error instanceof Error ? error.message : String(error), 500))
+    }
+    // 读文件期间用户点了 ×：读到的内容直接丢掉。
+    if (options.access?.isDenied(file.path)) return failed(EXCLUDED_FILE_TOOL_MESSAGE)
+    const base = { path: file.path, filename: item.name }
+    if (!text.trim()) {
+      return {
+        results: [{
+          callId: call.id,
+          name: 'read_note',
+          ok: true,
+          output: outputJson({
+            ...base, text: '', offset: 0, nextOffset: null, totalChars: 0,
+            note: '没有读到任何正文，可能是空白文件、扫描件、加密文件或文件太大。不能说已经读过它的内容。',
+          }),
+        }],
+        sources: [],
+      }
+    }
+    const results: VaultAgentToolResult[] = []
+    let offset = 0
+    while (offset < text.length) {
+      const output = outputJson({
+        ...base,
+        text: text.slice(offset, offset + READ_NOTE_MAX_CHARS),
+        offset,
+        nextOffset: offset + READ_NOTE_MAX_CHARS < text.length ? offset + READ_NOTE_MAX_CHARS : null,
+        totalChars: total,
+        ...(sourceTruncated
+          ? {
+              sourceTruncated: true,
+              note: `这份文件共 ${total.toLocaleString('zh-CN')} 字，超过单篇读取上限，只读了前 ${text.length.toLocaleString('zh-CN')} 字；回答时要说明。`,
+            }
+          : {}),
+      })
+      // 换行和引号多时一页会被 outputJson 缩短，下一页必须从真正交出去的位置接着读。
+      const delivered = JSON.parse(output) as { text?: string }
+      const length = delivered.text?.length ?? 0
+      if (length === 0) break
+      results.push({
+        callId: results.length === 0 ? call.id : `${call.id.slice(0, 58)}-p${results.length + 1}`,
+        name: 'read_note',
+        ok: true,
+        output,
+      })
+      offset += length
+    }
+    return {
+      results,
+      sources: [{ sourceId: call.id, filename: item.name, path: file.path, kind: 'read' }],
+    }
   }
 
   captureWriteSnapshots(plan: VaultOrganizePlan): VaultWriteSnapshot[] {
@@ -342,6 +448,19 @@ export class LocalVaultAgent {
     return next
   }
 
+  /** 方案会碰到的第一份被点掉的文件；整夹移动、删除时也看里面有没有。 */
+  planDeniedPath(plan: VaultOrganizePlan, access: VaultReadAccess): string | undefined {
+    for (const operation of this.resolvePlanPaths(plan).operations) {
+      const path = operation.type === 'move' ? operation.from : operation.path
+      if (access.isDenied(path)) return path
+      const inside = operation.type === 'move' || operation.type === 'trash_note'
+        ? access.deniedUnder?.(path)
+        : undefined
+      if (inside) return inside
+    }
+    return undefined
+  }
+
   /**
    * 确认卡出现前先在本机做一次完整 dry-run。失败只返回给工具循环重做方案，
    * 用户不会再看到一个注定无法执行的按钮。
@@ -349,8 +468,12 @@ export class LocalVaultAgent {
   async preflightPlan(
     plan: VaultOrganizePlan,
     skillContext?: ActiveLocalSkillContext,
+    access?: VaultReadAccess,
   ): Promise<void> {
     plan = this.resolvePlanPaths(plan)
+    if (access && this.planDeniedPath(plan, access)) {
+      throw new Error('方案里有用户点了 × 的文件，这次不能读也不能改。请去掉它，并告诉用户重新打开那份文件就能恢复')
+    }
     // 新建文件夹/移动/删除方案的全量路径校验（2026-08-17 客户反馈补上）：
     // 模型猜错路径时在这里一次列出全部问题打回重做，而不是等用户确认后才炸。
     const problems = collectOrganizePlanProblems(
@@ -455,13 +578,14 @@ export class LocalVaultAgent {
   async executeCalls(
     calls: VaultAgentToolCall[],
     skillContext?: ActiveLocalSkillContext,
+    access?: VaultReadAccess,
   ): Promise<VaultAgentExecution> {
     const results: VaultAgentToolResult[] = []
     const sources: VaultAgentExecution['sources'] = []
     let weeklyBusinessScan: WeeklyBusinessScanState | undefined
     for (const call of calls) {
       try {
-        const value = await this.executeReadCall(call, sources, skillContext)
+        const value = await this.executeReadCall(call, sources, skillContext, access)
         if (call.name === 'read_recent_documents' && value && typeof value === 'object') {
           const snapshotId = (value as Record<string, unknown>).snapshotId
           if (typeof snapshotId === 'string') {
@@ -499,7 +623,9 @@ export class LocalVaultAgent {
     call: VaultAgentToolCall,
     sources: VaultAgentExecution['sources'],
     skillContext?: ActiveLocalSkillContext,
+    access?: VaultReadAccess,
   ): Promise<unknown> {
+    const denied = (path: string): boolean => access?.isDenied(path) === true
     if (call.name === 'vault_search') {
       const query = toolText(call.arguments.query, 240)
       if (!query) throw new Error('vault_search 缺少 query')
@@ -528,6 +654,7 @@ export class LocalVaultAgent {
         maxTotalChars: 12_000,
         excludedFolders: [this.localSkillsRoot()],
         includedFolders: preferredFolders,
+        isDenied: access?.isDenied,
       })
       if (
         response.results.length === 0 &&
@@ -541,10 +668,13 @@ export class LocalVaultAgent {
           maxExcerptChars: 2_400,
           maxTotalChars: 12_000,
           excludedFolders: [this.localSkillsRoot()],
+          isDenied: access?.isDenied,
         })
         searchedScope = 'whole-vault-fallback'
       }
-      const safeResults = response.results.filter((result) => !this.protected(result.path))
+      const safeResults = response.results.filter(
+        (result) => !this.protected(result.path) && !denied(result.path),
+      )
       for (const result of safeResults) {
         this.recordSkillVaultRead(result.path, skillContext)
         sources.push({
@@ -643,6 +773,7 @@ export class LocalVaultAgent {
         readable?: boolean
       }> = []
       let scanTruncated = false
+      let excludedByUser = 0
       const walk = (folder: TFolder, level: number) => {
         if (entries.length >= LIST_FOLDER_SCAN_MAX_ENTRIES) {
           scanTruncated = true
@@ -656,6 +787,10 @@ export class LocalVaultAgent {
             break
           }
           if (this.protected(child.path)) continue
+          if (denied(child.path)) {
+            excludedByUser += 1
+            continue
+          }
           if (child instanceof TFolder) {
             entries.push({ path: child.path, type: 'folder' })
             walk(child, level + 1)
@@ -692,6 +827,8 @@ export class LocalVaultAgent {
         nextOffset,
         truncated: nextOffset !== null || scanTruncated,
         scanTruncated,
+        // 只给数量，不给名字：AI 能如实说“有 1 份你点掉了”，又看不到是哪一份。
+        ...(excludedByUser > 0 ? { excludedByUser } : {}),
         entries: page,
       }
     }
@@ -729,7 +866,7 @@ export class LocalVaultAgent {
       const recentLimit = clampInt(call.arguments.recentLimit, 16, 1, 40)
       return buildVaultInventory(
         this.app.vault.getFiles()
-          .filter((file) => !this.protected(file.path))
+          .filter((file) => !this.protected(file.path) && !denied(file.path))
           .map((file) => ({
             path: file.path,
             extension: file.extension,
@@ -861,7 +998,8 @@ export class LocalVaultAgent {
       }
       const paths = snapshot.paths
       const includeBaseline =
-        snapshot.mode === 'incremental' && offset === 0 && firstCharOffset === 0
+        snapshot.mode === 'incremental' && offset === 0 && firstCharOffset === 0 &&
+        !denied(snapshot.baselineArtifactPath ?? '')
 
       const documents: Array<{
         path: string
@@ -870,6 +1008,7 @@ export class LocalVaultAgent {
         offset: number
         content: string
         nextOffset: number | null
+        sourceTruncated?: true
       }> = []
       const skipped: Array<{ path: string; reason: string }> = []
       let usedChars = includeBaseline ? (snapshot.baselineContent?.length ?? 0) + 500 : 0
@@ -878,6 +1017,7 @@ export class LocalVaultAgent {
       let nextCharOffset = 0
       for (; index < paths.length; index++) {
         const path = paths[index]
+        if (denied(path)) continue
         const file = this.app.vault.getAbstractFileByPath(path)
         if (!(file instanceof TFile)) {
           skipped.push({ path, reason: '分页期间文件已移动或删除' })
@@ -913,6 +1053,7 @@ export class LocalVaultAgent {
             offset: result.offset,
             content: result.text,
             nextOffset: result.nextOffset,
+            ...(result.sourceTruncated && access?.limitNotes?.() ? { sourceTruncated: true as const } : {}),
           })
           this.recordSkillVaultRead(file.path, skillContext)
           if (result.nextOffset !== null) {
@@ -956,7 +1097,7 @@ export class LocalVaultAgent {
         changedFiles: snapshot.mode === 'incremental' ? paths.length : snapshot.scan.files.length,
         unchangedFiles: snapshot.unchangedFiles,
         ...(snapshot.mode === 'incremental' && offset === 0 && firstCharOffset === 0
-          ? { removedFiles: snapshot.removedPaths }
+          ? { removedFiles: snapshot.removedPaths.filter((path) => !denied(path)) }
           : {}),
         returnedFiles: documents.length,
         offset,
@@ -972,14 +1113,20 @@ export class LocalVaultAgent {
       const path = normalizeVaultRelativePath(call.arguments.path)
       if (!path) throw new Error('read_note 缺少合法 path')
       if (this.protected(path)) throw new Error('该文件属于插件保护范围，不能读取')
+      if (denied(path)) throw new Error(EXCLUDED_FILE_TOOL_MESSAGE)
       this.assertSkillReadPathAllowed(path, skillContext)
       // 批量逐字稿/PDF 可能远超 12 万字；offset 只决定从本机哪里继续读，
       // 单次上传仍受 READ_NOTE_MAX_CHARS 限制，不会把整份长文一次提交给模型。
       const offset = clampInt(call.arguments.offset, 0, 0, 8_000_000)
       const maxChars = clampInt(call.arguments.maxChars, 12_000, 500, READ_NOTE_MAX_CHARS)
       const result = await this.search.readPath(path, { offset, maxChars })
+      if (denied(path)) throw new Error(EXCLUDED_FILE_TOOL_MESSAGE)
       this.recordSkillVaultRead(path, skillContext)
       sources.push({ sourceId: call.id, filename: result.filename, path, kind: 'read' })
+      if (!access?.limitNotes?.()) {
+        delete result.sourceTruncated
+        delete result.note
+      }
       return result
     }
 
@@ -987,6 +1134,7 @@ export class LocalVaultAgent {
       if (!skillContext) throw new Error('本轮没有正在执行的 Skill')
       const rawPath = toolText(call.arguments.path, 240)
       const path = resolveSkillPath(rawPath, skillContext)
+      if (denied(path)) throw new Error(EXCLUDED_FILE_TOOL_MESSAGE)
       const offset = clampInt(call.arguments.offset, 0, 0, 1_000_000)
       const maxChars = clampInt(call.arguments.maxChars, 12_000, 500, READ_NOTE_MAX_CHARS)
       const file = this.app.vault.getAbstractFileByPath(path)
@@ -995,6 +1143,7 @@ export class LocalVaultAgent {
         throw new Error(`Skill 工具只能读取文字型文件：${path}`)
       }
       const text = await this.app.vault.cachedRead(file)
+      if (denied(path)) throw new Error(EXCLUDED_FILE_TOOL_MESSAGE)
       const content = text.slice(offset, offset + maxChars)
       const nextOffset = offset + content.length < text.length ? offset + content.length : null
       const readThrough = extendContiguousRead(

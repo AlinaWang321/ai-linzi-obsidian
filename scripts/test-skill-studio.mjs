@@ -1090,7 +1090,7 @@ assert.match(
 )
 assert.match(
   mainSource,
-  /const currentNoteRequested =\s*!skillCreatorTurn\s*&&\s*!skillUpdaterTurn\s*&&\s*!consultationWorkflowTaskTurn/,
+  /const currentNoteRequested =\s*!sceneTurn\s*&&\s*!skillCreatorTurn\s*&&\s*!skillUpdaterTurn\s*&&\s*!consultationWorkflowTaskTurn/,
   '咨询闭环按钮续跑时，不得因指令中的“当前咨询材料”误走当前笔记门禁',
 )
 assert.match(
@@ -1151,7 +1151,7 @@ assert.match(
 )
 assert.match(
   runSendTurnSource,
-  /const skillCreatorExtraction = extractCreateLocalSkillBlocks\(answer\)[\s\S]{0,160}const returnedSkillCreatorBlock = skillCreatorExtraction\.blocks\.length > 0[\s\S]{0,1800}skillCreatorResult: skillCreatorTurn \|\| returnedSkillCreatorBlock \|\| undefined/,
+  /const skillCreatorExtraction = extractCreateLocalSkillBlocks\(answer\)[\s\S]{0,160}const returnedSkillCreatorBlock = skillCreatorExtraction\.blocks\.length > 0[\s\S]{0,2200}skillCreatorResult: skillCreatorTurn \|\| returnedSkillCreatorBlock \|\| undefined/,
   '主模型按语义返回的新建协议也必须走完整 Creator 校验，非法包不能出现安装按钮',
 )
 assert.match(

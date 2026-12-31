@@ -744,6 +744,91 @@
   background: transparent;
 }
 
+/* 「AI 可以看」标签行：纯文字加一个 ×，不套框；名字太长时省略，悬停看完整路径。 */
+.ai-linzi-scene-tags {
+  display: flex;
+  flex: 1 1 100%;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 8px;
+  min-width: 0;
+}
+
+.ai-linzi-scene-tag {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  min-width: 0;
+}
+
+/* 「更换附件 / 清除附件」始终挨在一起，不会一个飘在右边、一个掉到下一行。 */
+.ai-linzi-scene-actions {
+  display: inline-flex;
+  gap: 12px;
+  min-height: 24px;
+  align-items: center;
+}
+
+.ai-linzi-root .ai-linzi-scene-tag .ai-linzi-scene-label {
+  flex: 0 0 auto;
+}
+
+.ai-linzi-root .ai-linzi-scene-tag .ai-linzi-scene-title {
+  flex: 0 1 auto;
+  max-width: 15em;
+  overflow: hidden;
+  color: var(--text-muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ai-linzi-root .ai-linzi-composer .ai-linzi-authorized-content-status .ai-linzi-scene-remove {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  color: var(--text-faint);
+}
+
+.ai-linzi-scene-remove svg {
+  width: 13px;
+  height: 13px;
+}
+
+.ai-linzi-root .ai-linzi-composer .ai-linzi-authorized-content-status .ai-linzi-scene-remove:focus-visible {
+  outline: 2px solid var(--interactive-accent);
+  outline-offset: -2px;
+  border-radius: 4px;
+}
+
+/* 回答下面的真实读取回执：一行淡色小字，长标题正常换行。 */
+.ai-linzi-read-receipt {
+  margin-top: 4px;
+  padding: 0 2px;
+  color: var(--text-faint);
+  font-size: var(--font-ui-smaller);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.ai-linzi-history-cut {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 10px 0;
+  color: var(--text-faint);
+  font-size: var(--font-ui-smaller);
+}
+
+.ai-linzi-history-cut::before,
+.ai-linzi-history-cut::after {
+  content: '';
+  flex: 1 1 0;
+  height: 1px;
+  background: var(--background-modifier-border);
+}
+
 .ai-linzi-long-document-button {
   background: #0057ff;
   color: #fff;

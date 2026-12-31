@@ -1,4 +1,5 @@
 import type { App } from 'obsidian'
+import { findDeniedPathInRequest, type SceneFile } from './scene-files'
 
 export interface VaultRunJournal {
   version: 1
@@ -11,10 +12,25 @@ export interface VaultRunJournal {
   nextBody?: Record<string, unknown>
   pending?: { requestId: string; body: Record<string, unknown> }
   snapshots: { path: string; mtime: number; size: number }[]
-  reads: Record<string, { nextOffset: number | null; totalChars: number }>
+  /** truncatedAt：文件比本机能读的更长，只读到这里；续跑后也不能说“全文”。 */
+  reads: Record<string, { nextOffset: number | null; totalChars: number; truncatedAt?: number }>
   plan: string[]
   summaries: Record<string, string>
   drafts: Record<string, string>
+  /** 任务开始时锁定的代号和路径；续跑时 @1 仍指同一份文件。 */
+  scene?: SceneFile[]
+}
+/** 断点里只要出现过这份文件（来源、清单、草稿依据、待发请求），就算用过它。 */
+export function vaultRunMentions(journal: VaultRunJournal, isDenied: (path: string) => boolean): boolean {
+  const paths = [
+    ...journal.snapshots.map(item => item.path),
+    ...journal.plan,
+    ...Object.keys(journal.reads),
+    ...Object.keys(journal.summaries),
+    ...(journal.scene ?? []).map(item => item.path), // 还没读正文，待发请求里也已经有它的标题
+  ]
+  return paths.some(isDenied) ||
+    [journal.nextBody, journal.pending?.body].some(body => Boolean(body && findDeniedPathInRequest(body, isDenied)))
 }
 const isRecord = (value: unknown): value is Record<string, unknown> => Boolean(value && typeof value === 'object' && !Array.isArray(value))
 const TTL = 24 * 60 * 60 * 1000
@@ -147,10 +163,16 @@ export async function recoverableVaultStep(host: RecoverableStepHost, journal: V
     }
   } catch (error) {
     if (signal?.aborted) {
+      let timer = 0
       try {
-        const cancelled = await host.request(endpoint, { method: 'POST', body: { requestId: pending.requestId, action: 'cancel' } })
+        // 取消请求自己也可能一直不返回；最多等 4 秒，结果不明时保留编号和断点，下次再查。
+        const cancelled = await Promise.race([
+          host.request(endpoint, { method: 'POST', body: { requestId: pending.requestId, action: 'cancel' } }),
+          new Promise<Record<string, unknown>>((resolve) => { timer = window.setTimeout(() => resolve({}), 4_000) }),
+        ])
         if (cancelled.status === 'cancelled') journal.pending = undefined
       } catch { /* Keep the same request id: recovery will query/cancel, never blindly regenerate. */ }
+      finally { window.clearTimeout(timer) }
     }
     await host.save()
     throw error

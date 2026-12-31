@@ -108,7 +108,7 @@ export function scanLocalStats(plugin: AiLinziPlugin): LocalStats {
   const weekStart = startOfWeekMs(now)
   const monthPrefix = localDate(now.getTime()).slice(0, 7)
   // 第二大脑统计的是「内容资产」，不只 Markdown：客户把 PDF/Word/PPT 等资料放进
-  // Raw/Inbox 时也必须被数进去（2026-08-17 No.283 反馈：Raw 全是 PDF 却显示 0）。
+  // Raw/Inbox 时也必须被数进去（2026-08-17 用户反馈：Raw 全是 PDF 却显示 0）。
   // 图片/音视频等附件不算，避免配图把数字灌水。
   const files = plugin.app.vault
     .getFiles()

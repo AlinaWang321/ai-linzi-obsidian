@@ -11,8 +11,15 @@ export interface AuthorizedContentLimits {
 }
 
 export type AuthorizedContentSelection =
-  | { mode: 'chat'; paths: string[]; folderPaths: string[]; totalChars: number }
-  | { mode: 'long-document'; path: string; totalChars: number }
+  | {
+      mode: 'chat'
+      paths: string[]
+      folderPaths: string[]
+      totalChars: number
+      /** 用户亲手一份一份勾上的；“添加整个文件夹”带进来的不算。 */
+      pickedPaths: string[]
+    }
+  | { mode: 'long-document'; path: string; totalChars: number; picked: boolean }
 
 /**
  * 用户主动授权的本地内容选择器。
@@ -31,6 +38,7 @@ export class AuthorizedContentModal extends Modal {
   private currentFolderPath = ''
   private searchText = ''
   private submitted = false
+  private readonly picked = new Set<string>()
   private folderTreeEl!: HTMLElement
   private browserTitleEl!: HTMLElement
   private listEl!: HTMLElement
@@ -44,6 +52,7 @@ export class AuthorizedContentModal extends Modal {
     initialPaths: string[],
     private readonly limits: AuthorizedContentLimits,
     initialFolderPaths: string[] = [],
+    private readonly isExcluded: (path: string) => boolean = () => false,
   ) {
     super(app)
     this.files = app.vault
@@ -121,6 +130,7 @@ export class AuthorizedContentModal extends Modal {
     const clearBtn = footer.createEl('button', { text: '清空选择' })
     clearBtn.onclick = () => {
       this.selected.clear()
+      this.picked.clear()
       this.selectedFolderRoots.clear()
       this.renderFiles()
     }
@@ -194,9 +204,13 @@ export class AuthorizedContentModal extends Modal {
   }
 
   private addCurrentFolder(): void {
-    const matches = this.files.filter((file) => isInsideFolder(file, this.currentFolderPath))
+    const inside = this.files.filter((file) => isInsideFolder(file, this.currentFolderPath))
+    // 点过 × 的不跟着整夹回来，也不占份数和字数；要恢复得单独勾选它。
+    const matches = inside.filter((file) => this.picked.has(file.path) || !this.isExcluded(file.path))
+    const skipped = inside.length - matches.length
+    if (skipped > 0) new Notice(`这个文件夹里有 ${skipped} 份你点过 × 的文件，没有带上。要恢复，请单独勾选它。`, 7000)
     if (matches.length === 0) {
-      new Notice('这个文件夹及其子文件夹里没有支持的文件')
+      if (skipped === 0) new Notice('这个文件夹及其子文件夹里没有支持的文件')
       return
     }
     const additions = matches.filter((file) => !this.selected.has(file.path))
@@ -213,7 +227,7 @@ export class AuthorizedContentModal extends Modal {
       return
     }
     for (const file of additions) this.selected.add(file.path)
-    this.selectedFolderRoots.add(this.currentFolderPath)
+    if (skipped === 0) this.selectedFolderRoots.add(this.currentFolderPath)
     new Notice(`已添加「${folderLabel(this.currentFolderPath)}」中的 ${additions.length} 份文件`)
     this.renderFiles()
   }
@@ -258,9 +272,12 @@ export class AuthorizedContentModal extends Modal {
           new Notice(`单次最多选择 ${this.limits.maxFiles} 份文件`)
           return
         }
-        if (checkbox.checked) this.selected.add(file.path)
-        else {
+        if (checkbox.checked) {
+          this.selected.add(file.path)
+          this.picked.add(file.path)
+        } else {
           this.selected.delete(file.path)
+          this.picked.delete(file.path)
           // 用户手动取消了整夹里的一份文件后，不能再对模型声称
           // 「该文件夹」是当前完整范围。
           for (const root of [...this.selectedFolderRoots]) {
@@ -319,7 +336,7 @@ export class AuthorizedContentModal extends Modal {
         return files.length > 0 && files.every((file) => this.selected.has(file.path))
       })
       .slice(0, 8)
-    this.resolve({ mode: 'chat', paths: [...this.selected], folderPaths, totalChars })
+    this.resolve({ mode: 'chat', paths: [...this.selected], folderPaths, totalChars, pickedPaths: [...this.picked] })
     this.close()
   }
 
@@ -341,7 +358,12 @@ export class AuthorizedContentModal extends Modal {
         this.limits.longDocumentMaxChars,
       )
       this.submitted = true
-      this.resolve({ mode: 'long-document', path: file.path, totalChars: document.totalChars })
+      this.resolve({
+        mode: 'long-document',
+        path: file.path,
+        totalChars: document.totalChars,
+        picked: this.picked.has(file.path),
+      })
       this.close()
     } catch (error) {
       new Notice(error instanceof Error ? error.message : String(error), 9000)

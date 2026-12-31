@@ -22,6 +22,12 @@ assert.equal(terminal.pending,undefined)
 const stopped=journal(),abort=new AbortController();let cancelled=false
 await assert.rejects(cache.recoverableVaultStep({...host,request:async(_p,init)=>{if(init.body?.action==='cancel'){cancelled=true;return{status:'cancelled'}}abort.abort();return {status:'running'}}},stopped,{},abort.signal), /已停止/)
 assert.equal(cancelled,true); assert.equal(stopped.pending,undefined)
+{ // 取消请求一直不返回时也要收尾，并保留编号，不能让对话一直切不走。
+  const stuck=journal(),stop=new AbortController(),real=globalThis.window.setTimeout
+  globalThis.window.setTimeout=(fn,ms)=>real(fn,ms===4000?20:ms)
+  await assert.rejects(cache.recoverableVaultStep({...host,request:async(_p,init)=>{if(init.body?.action==='cancel')return new Promise(()=>{});stop.abort();return {status:'running'}}},stuck,{},stop.signal), /已停止/)
+  globalThis.window.setTimeout=real; assert.ok(stuck.pending)
+}
 const x=journal(); work.runVaultWorkTool(x,'set_task_plan',{sourcePaths:['raw/a.md','raw/b.md']},()=>true)
 work.recordWorkRead(x,'raw/a.md',JSON.stringify({offset:100,nextOffset:null,totalChars:200}))
 assert.equal(x.reads['raw/a.md'],undefined,'tail page alone cannot mark complete')

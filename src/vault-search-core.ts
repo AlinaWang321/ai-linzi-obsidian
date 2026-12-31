@@ -11,6 +11,8 @@ export interface VaultSearchOptions {
   maxExcerptChars?: number
   maxTotalChars?: number
   excludedPaths?: string[]
+  /** 用户点了 × 的文件：在建候选之前就剔除，摘要、统计和索引命中都不会带出它。 */
+  isDenied?: (path: string) => boolean
   /** 整个文件夹树不参与普通 Vault 搜索，例如用户指定的本地 Skills 根目录。 */
   excludedFolders?: string[]
   /** 只在这些文件夹树内检索；为空时表示整个 Vault。 */

@@ -36,6 +36,14 @@ const PATCH_CLOSE = '</AI_LINZI_NOTE_PATCH>'
 const MAX_OPERATIONS = 30
 const MAX_TEXT_LENGTH = 12_000
 
+/** 去掉“不要修改正文”“先别动标题”这类明确说不改的半句，剩下的才拿去判断要不要改。 */
+export function withoutNegatedEdits(text: string): string {
+  return text.replace(
+    /(?:不要|不用|不必|不需要|无需|请勿|切勿|先别|先不|别)[^，。,.；;！!？?\n]{0,8}(?:修改|改|动|替换|删|加入|加上|补充|润色|调整|编辑)[^，。,.；;！!？?\n]*/gu,
+    '',
+  )
+}
+
 /**
  * 只把明确针对当前文章/笔记的编辑指令送进局部修改协议。
  * 普通讨论（例如“产品应该怎么调整”）不会因为出现“调整”两个字而误触发。

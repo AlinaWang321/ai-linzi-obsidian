@@ -85,6 +85,11 @@ const searchedAndRead = [
   { sourceId: 'search-1', path: '草稿箱/候选 B.md', kind: 'search' },
   { sourceId: 'read-1', path: '草稿箱/8月28日文章.md', kind: 'read' },
 ]
+// 读完当前这篇又顺手搜了一次库：仍记得它是刚才那篇。
+assert.equal(core.selectLockedConversationSource(core.keepStrongestSources([
+  { sourceId: 'current-note:甲.md', path: '甲.md', kind: 'current-note' },
+  { sourceId: 's1', path: '乙.md', kind: 'search' }, { sourceId: 's1', path: '甲.md', kind: 'search' },
+])), '甲.md')
 assert.equal(
   core.selectLockedConversationSource(searchedAndRead),
   '草稿箱/8月28日文章.md',

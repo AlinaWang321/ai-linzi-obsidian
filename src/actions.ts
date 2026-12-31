@@ -458,8 +458,10 @@ function runningNotice(label: string): Notice {
 
 // ── 四个技能动作 ────────────────────────────────────
 
-export async function runTopicRadar(plugin: AiLinziPlugin) {
-  const activeFile = plugin.rememberCurrentMarkdownFile()
+export async function runTopicRadar(plugin: AiLinziPlugin, isExcluded?: (path: string) => boolean) {
+  const current = plugin.rememberCurrentMarkdownFile()
+  // 当前笔记点过 ×：弹窗照常能用，只是不提供“使用当前笔记”。
+  const activeFile = current && isExcluded?.(current.path) ? null : current
   const input = await new TopicRadarModal(
     plugin.app,
     plugin.settings.defaultNiche,

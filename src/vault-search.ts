@@ -45,6 +45,24 @@ interface CachedVaultDocument extends VaultSearchDocument {
   mtime: number
   size: number
   indexState: VaultIndexRecord['state']
+  /** 原文比本机单篇读取上限更长，后面的内容没有读进来。 */
+  sourceTruncated?: true
+}
+
+/** 读到末尾也不等于读完整篇；读不到正文更不能当成“已读完”。 */
+function readLimitNote(document: VaultSearchDocument): { sourceTruncated?: true; note?: string } {
+  if ((document as CachedVaultDocument).sourceTruncated) {
+    return {
+      sourceTruncated: true,
+      note: `这份文件超过本机单篇 ${MAX_INDEX_CHARS_PER_NOTE.toLocaleString('zh-CN')} 字的读取上限，后面的内容没有读到；回答时要说明只读了前面这部分。`,
+    }
+  }
+  if (!document.text.trim()) {
+    return {
+      note: '没有读到任何正文，可能是空白文件、扫描件、加密文件或文件太大。不能说已经读过它的内容。',
+    }
+  }
+  return {}
 }
 
 export interface LocalVaultSearchResponse {
@@ -371,8 +389,9 @@ export class LocalVaultSearch {
     const includedFolders = (options.includedFolders ?? []).filter(Boolean)
     const files = this.eligibleFiles(excludedFolders).filter(
       (file) =>
-        includedFolders.length === 0 ||
-        includedFolders.some((folder) => isPathInsideFolder(file.path, folder)),
+        !options.isDenied?.(file.path) &&
+        (includedFolders.length === 0 ||
+          includedFolders.some((folder) => isPathInsideFolder(file.path, folder))),
     )
     const livePaths = new Set(files.map((file) => file.path))
     for (const path of this.cache.keys()) {
@@ -489,6 +508,8 @@ export class LocalVaultSearch {
     offset: number
     nextOffset: number | null
     totalChars: number
+    sourceTruncated?: true
+    note?: string
   }> {
     await this.activateIndex()
     const file = this.app.vault.getAbstractFileByPath(path)
@@ -509,6 +530,7 @@ export class LocalVaultSearch {
       offset,
       nextOffset,
       totalChars: document.text.length,
+      ...readLimitNote(document),
     }
   }
 
@@ -526,6 +548,8 @@ export class LocalVaultSearch {
     offset: number
     totalChars: number
     nextOffset: number | null
+    sourceTruncated?: true
+    note?: string
   }> {
     await this.activateIndex()
     const file = this.app.vault.getAbstractFileByPath(path)
@@ -545,6 +569,7 @@ export class LocalVaultSearch {
       offset,
       totalChars: document.text.length,
       nextOffset: offset + text.length < document.text.length ? offset + text.length : null,
+      ...readLimitNote(document),
     }
   }
 
@@ -557,25 +582,32 @@ export class LocalVaultSearch {
       const extension = file.extension.toLocaleLowerCase()
       const maxFileBytes = LOCAL_SEARCH_FILE_LIMITS[extension] ?? 0
       let text = ''
+      let sourceTruncated = false
       let indexState: CachedVaultDocument['indexState'] = 'empty'
+      // 多读 1 个字，只用来判断原文是不是还有后续。
+      const readLimit = MAX_INDEX_CHARS_PER_NOTE + 1
       if (maxFileBytes > 0 && file.stat.size <= maxFileBytes) {
         if (extension === 'md') {
-          text = (await this.app.vault.cachedRead(file)).slice(0, MAX_INDEX_CHARS_PER_NOTE)
+          text = (await this.app.vault.cachedRead(file)).slice(0, readLimit)
         } else {
           const data = new Uint8Array(await this.app.vault.readBinary(file))
           if (extension === 'txt') {
-            text = decodePlainText(data, MAX_INDEX_CHARS_PER_NOTE)
+            text = decodePlainText(data, readLimit)
           } else if (extension === 'pdf') {
-            text = await extractPdfText(data, MAX_INDEX_CHARS_PER_NOTE)
+            text = await extractPdfText(data, readLimit)
           } else if (extension === 'docx') {
-            text = extractDocxText(data, MAX_INDEX_CHARS_PER_NOTE)
+            text = extractDocxText(data, readLimit)
           } else if (extension === 'html' || extension === 'htm') {
-            text = extractHtmlText(data, MAX_INDEX_CHARS_PER_NOTE)
+            text = extractHtmlText(data, readLimit)
           } else if (extension === 'pptx') {
-            text = extractPptxText(data, MAX_INDEX_CHARS_PER_NOTE)
+            text = extractPptxText(data, readLimit)
           } else if (extension === 'xlsx') {
-            text = extractXlsxText(data, MAX_INDEX_CHARS_PER_NOTE)
+            text = extractXlsxText(data, readLimit)
           }
+        }
+        if (text.length > MAX_INDEX_CHARS_PER_NOTE) {
+          sourceTruncated = true
+          text = text.slice(0, MAX_INDEX_CHARS_PER_NOTE)
         }
         if (text.trim()) indexState = 'ready'
       } else {
@@ -588,6 +620,7 @@ export class LocalVaultSearch {
         mtime: file.stat.mtime,
         size: file.stat.size,
         indexState,
+        ...(sourceTruncated ? { sourceTruncated: true as const } : {}),
       }
       this.cache.set(file.path, next)
       return next
