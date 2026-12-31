@@ -232,6 +232,10 @@ export type VaultAnswerRetryReason =
   | 'batch_unread_remaining'
   /** 回答里说用了手边某份文件，本轮却没有任何读取回执。 */
   | 'scene_unread'
+  /** 写东西、问自己的事，却一次都没去库里找：让 AI 再判断一次要不要找。 */
+  | 'search_first'
+  /** 只看了搜索片段就动笔。 */
+  | 'snippets_only'
 
 /**
  * 跨用户轮次的 Vault 任务状态（2026-08-17 阶段 A）。
@@ -2018,6 +2022,13 @@ export function isOnlyFileErrand(answer: string): boolean {
     /^我(?:现在|这就|先|来|去|再)+(?:把|去|来)?(?:(?!建议)[^说讲答]){0,14}(?:看一下|看一遍|看看|看完|看.{0,8}(?:篇|份|表|档案|笔记|文件|资料|记录|附件|原文)|(?<!解)读|查|核对|核实|搜|翻|打开|找(?:一下|出来|到|全|齐)|找.{0,14}(?:档案|笔记|文件|资料|记录|附件|原文))/u.test(clauses[0])
 }
 
+/** “不要看我的笔记”“只根据这次对话回答”：说了就不再催着去找。 */
+export function deniesNotes(question: string): boolean {
+  const text = question.normalize('NFKC').replace(/\s+/g, '')
+  return /(?:不要|别|不用|不必|无需|不准|不许|不想)[^,，。;；!?]{0,6}(?:看|读|翻|查|用|找|搜|参考|引用|结合|带)[^,，。;；!?]{0,8}(?:笔记|资料|文件|库|档案|文档|记录)/u.test(text) ||
+    /只(?:根据|用|按|看)[^,，。;；!?]{0,12}(?:对话|聊天|我(?:给|发|贴|说)|这段|下面)/u.test(text)
+}
+
 /** 短回答里说“我先找找有没有相关记录”“我先找一下你之前的内容”。调用方确认过一次都没找，才算没做完。 */
 export function announcesLookup(answer: string): boolean {
   const text = answer.normalize('NFKC').replace(/\s+/g, '')
@@ -2025,20 +2036,36 @@ export function announcesLookup(answer: string): boolean {
     /(?:^|[,。;!?—\-…])(?:那|好的?)?我(?:现在|这就|来|会|得|要)?(?:先|去)(?:去|来|在|从|帮你|把|到)?[^,。;!?你]{0,14}?(?:找找|找一下|找出|找到|搜|查一下|查查|查找|翻一下|翻翻|读一下|检索|核对)/u.test(text)
 }
 
-/** “我这里没有这段记录”“你没跟我说过”“不能瞎猜”。调用方确认过一次都没找，就得先去库里找。 */
-export function deniesRecord(question: string, answer: string): boolean {
-  if (/(?:不要|别|不用|不必|无需|先别)[^,，。]{0,6}(?:看|读|翻|查|用|找|搜)/u.test(question.normalize('NFKC'))) return false
+/** “我这里没有这段记录”“你没跟我说过”“不能瞎猜”。调用方确认过一次都没找，才让 AI 再判断一次。 */
+export function deniesRecord(answer: string): boolean {
   const text = answer.normalize('NFKC').replace(/[\s*]+/g, '').slice(0, 200)
   return /我(?:这里|这边|手上|目前|暂时|现在|还|只知道)?[^。!?你]{0,8}(?:没有|没|不知道|不清楚|查不到|看不到)[^。!?]{0,24}(?:记录|说过|提过|告诉|资料|原因)/u.test(text) ||
     /(?:你|当时|之前)[^。!?]{0,12}没(?:有)?[^。!?]{0,6}(?:跟我说|和我说|告诉我|说过|提过|留下)/u.test(text) ||
-    /不(?:能|想|会|该)(?:替你|帮你)?(?:瞎|乱|凭空)?(?:猜|编)/u.test(text)
+    /不(?:能|想|会|该)(?:替你|帮你)?(?:瞎|乱|凭空)?(?:猜(?!测)|编(?!程|辑|码|制|写|排|曲|剧))/u.test(text)
 }
 
-/** 他要的是一份写出来的东西，不是问一件旧事。 */
+/** 他要的是一份写出来的东西，不是问一件旧事、一个概念，也不是接着改刚写好的。 */
 export function asksForDraft(question: string): boolean {
   const text = question.normalize('NFKC').replace(/\s+/g, '')
   return /写|起草|草拟|拟一|设计|策划|方案|计划|文案|口播|大纲|准备|复盘/u.test(text) &&
-    !/写过|写的|什么时候|哪[篇份天个]|有没有|为什么|是怎么/u.test(text)
+    !/写过|写的|什么时候|哪[篇份天个]|有没有|为什么|是怎么|什么是|什么叫|什么意思|翻译/u.test(text) && !revisesAnswer(text)
+}
+const revisesAnswer = (text: string): boolean =>
+  /刚才|刚刚|刚写|上面|这一?[段句版]|改通顺|润色|再(?:短|长|改|来|写|口语|精简|具体|正式|活泼)/u.test(text)
+
+/** 问的是他自己的事：“我后来为什么停了”“我现在最大的问题是什么”。 */
+function asksAboutSelf(question: string): boolean {
+  const text = question.normalize('NFKC').replace(/\s+/g, '')
+  return /我(?!们)/u.test(text) && /什么|怎么|哪|多少|有没有|几[个次篇场]|到哪|吗/u.test(text) && !revisesAnswer(text)
+}
+
+/**
+ * 值不值得让 AI 再判断一次要不要去库里找。要不要找仍由它定，这里认错了只是多问一次；
+ * 贴了一大段文字的不算，那多半是要处理他贴的内容。
+ */
+export function worthSecondLook(question: string, answer: string): boolean {
+  return question.length <= 300 && !deniesNotes(question) &&
+    (asksForDraft(question) || asksAboutSelf(question) || announcesLookup(answer) || deniesRecord(answer))
 }
 
 /** 只看了搜索片段就动笔，或者说完“再给你一版初稿”就停了：先把相关的读全再写。反问是哪一位的不算。 */
@@ -2048,16 +2075,17 @@ export function draftedFromSnippets(question: string, answer: string): boolean {
   return true
 }
 
-/** AI 偶尔把自己盘算下一步的英文漏进回答（“user asks… Need read… tool call”）。用户要的英文内容不会写这些。 */
-const LEAKED_INTERNAL = /\btool calls?\b|\bmust call\b|\bread_note\b|\bvault_search\b|\bvault read\b|\bper (?:the )?rules\b|\bsystem prompt\b|\bnot final\b/giu
-const LEAKED_ASIDE = /\buser (?:asks|wants|asked|said)\b|\bneed (?:vault |to )?(?:read|call|search)\b/iu
-export function withoutLeakedThought(answer: string): string | undefined {
+/**
+ * AI 偶尔把自己盘算下一步的英文漏进回答（“user asks… Must call read_note… tool call”）。
+ * 至少要提到一次内部工具，光有 per the rules、not final 这类普通英文不算；他要的就是英文时也不管。
+ */
+const LEAKED_TOOL = /\btool calls?\b|\bread_note\b|\bvault_search\b|\bvault read\b/iu
+const LEAKED_ASIDE = /\buser (?:asks|wants|asked|said)\b|\bneed (?:vault |to )?(?:read|call|search)\b|\bmust call\b|\bper (?:the )?rules\b|\bnot final\b/giu
+export function withoutLeakedThought(question: string, answer: string): string | undefined {
+  if (/英文|英语|翻译|english|translate/iu.test(question) || (question.match(/[a-z]/giu)?.length ?? 0) > question.length * 0.4) return undefined
   const parts = answer.split(/\n{2,}/u)
-  const at = parts.findIndex((part) => {
-    const letters = part.match(/[a-z]/giu)?.length ?? 0
-    return letters > part.length * 0.5 && new Set(part.match(LEAKED_INTERNAL)?.map((hit) => hit.toLowerCase())).size + (LEAKED_ASIDE.test(part) ? 1 : 0) >= 2 &&
-      part.search(LEAKED_INTERNAL) >= 0
-  })
+  const at = parts.findIndex((part) => (part.match(/[a-z]/giu)?.length ?? 0) > part.length * 0.5 &&
+    LEAKED_TOOL.test(part) && (part.match(LEAKED_ASIDE)?.length ?? 0) >= 1)
   return at < 0 ? undefined : parts.slice(0, at).join('\n\n').trim()
 }
 

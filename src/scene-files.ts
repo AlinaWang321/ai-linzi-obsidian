@@ -485,9 +485,10 @@ const titleKey = (text: string): string =>
  */
 export function namedNoteToEdit(question: string, titles: string[]): string | undefined {
   const text = question.normalize('NFKC').replace(/\s+/g, '')
-  if (text.length > 400 || /任务|待办|提醒我|客户管理|客户库|crm|工作台/iu.test(text)) return undefined
+  if (text.length > 400 || /任务|待办|提醒我|客户管理|客户库|客户系统|管理系统|crm|工作台/iu.test(text)) return undefined
   const named = /(?:^|[,，。;；!！?？:：])(?:请|麻烦|帮我|你|再|顺便)*(?:在|往|给|把|将)?([^,，。;；!！?？:：]{2,24}?)(?:这篇|那篇|这份|那份)?(?:笔记|文档)?(?:里面|里边|里|中|后面|末尾|最后).{0,40}?(?:加|补|添|写上|写进|改成|改为|改一下|删掉|去掉|换成)/u.exec(text)?.[1]
   const key = named ? titleKey(named) : ''
   if (key.length < 3) return undefined
-  return titles.find((title) => titleKey(title) === key) ?? titles.find((title) => titleKey(title).includes(key))
+  // 名字要对得上，前面带日期、编号的也认；只对上一半的（客户系统 / 客户系统操作指南）不认。
+  return titles.find((title) => titleKey(title).replace(/^\d+/u, '') === key.replace(/^\d+/u, ''))
 }

@@ -765,18 +765,26 @@ console.log('第13组 空承诺整段扫描（0.7.66）')
   ]) assert.equal(core.announcesLookup(real), false, real)
   for (const no of [
     '小周，我知道你在为何姐准备三个月陪跑方案，但**我这里没有你答应她的具体时间记录**，不能瞎猜。', '小周，我只知道你后来停了免费咨询，**具体原因你还没跟我说过**，我不想替你编一个。',
-    '小周，我知道你后来把免费咨询停了，但具体是因为什么，当时没留下明确原因。', '我目前没有这位客户的资料。',
-  ]) assert.equal(core.deniesRecord('我后来为什么停了', no), true, no)
-  assert.equal(core.deniesRecord('不要看我的笔记，直接说说我为什么停了', '我这里没有这段记录。'), false)
-  for (const real of ['这个岗位要求挺高，但我觉得自己还可以。', '自由职业定价先看你的时间成本。', '杭州更适合，西湖边没有太多车。', '面试官没有告诉你结果时，可以三天后问一次。', '定价没有标准答案，但不能低于成本。'])
-    assert.equal(core.deniesRecord('随便聊聊', real), false, real)
+    '小周，我知道你后来把免费咨询停了，但具体是因为什么，当时没留下明确原因。', '我目前没有这位客户的资料。', '我这边没有你当时明确说过的具体原因，不敢把猜测说成你说过的话。',
+  ]) assert.equal(core.deniesRecord(no), true, no)
+  for (const real of ['这个岗位要求挺高，但我觉得自己还可以。', '不会编程也可以从模板开始。', '杭州更适合，西湖边没有太多车。', '面试官没有告诉你结果时，可以三天后问一次。', '定价没有标准答案，但不能低于成本。'])
+    assert.equal(core.deniesRecord(real), false, real)
+  // 说了不看笔记的，一律不催；要写东西、问自己的事，才让 AI 再判断一次。
+  for (const no of ['不要看我的笔记，直接说说自由职业一般怎么定价', '不要参考我的笔记，只根据这次对话回答', '别翻资料，帮我写条朋友圈', '只用我贴的这段写'])
+    assert.equal(core.worthSecondLook(no, '我这里没有这段记录。'), false, no)
+  for (const yes of ['写三个小红书标题，推我的三个月陪跑', '帮我写条朋友圈，讲讲为什么不要海投', '免费咨询我后来为什么停了', '你觉得我现在最大的问题是什么'])
+    assert.equal(core.worthSecondLook(yes, '好的，内容如下。'), true, yes)
+  for (const no of ['你好呀，今天有点累', '什么是机会成本，一句话说', '翻译成英文：我们下周三下午见', '讲个冷笑话', '谢谢，很有用', '上海和杭州哪个更适合周末散步', '再短一点，口语一点', '把刚才那条写得口语一点', '帮我改通顺：「这个岗位呢要求是挺高的」'])
+    assert.equal(core.worthSecondLook(no, '好的，内容如下。'), false, no)
   for (const q of ['写一篇公众号，主题是空窗期怎么跟面试官讲', '帮我准备林岚谈薪那次咨询', '给何姐写一份陪跑方案', '以我平时写东西的风格，写一段讲简历的话', '帮我把这三个月做个复盘']) assert.equal(core.asksForDraft(q), true, q)
   for (const q of ['我之前为什么决定不做训练营来着', '我什么时候答应何姐给方案的', '我有没有写过关于宠物殡葬的东西', '十月哪篇文章带来的咨询最多', '我是怎么讲空窗期的']) assert.equal(core.asksForDraft(q), false, q)
   assert.equal(core.draftedFromSnippets('写一篇公众号，主题是空窗期', '先把空窗期和你的方法对齐，再给你一版能直接改的初稿。'), true)
   assert.equal(core.draftedFromSnippets('给李薇写一份求职方案', '我查到两位李薇，你要写哪一位的求职方案？'), false)
   assert.equal(core.draftedFromSnippets('我跟老许是怎么谈的分成', '你推荐的人入职后，老许付你首月薪水的 10%。'), false)
   const leaked = '我用阿哲的案例来写，发布前你再核对一下。\n\nOops explicit user asks write Xiaohongshu, no matching skill per rules. Need vault read due public content. Must call read_note, not final.'
-  assert.equal(core.withoutLeakedThought(leaked), '我用阿哲的案例来写，发布前你再核对一下。')
-  for (const fine of ['好的，译文如下：\n\nWe need to read the contract before the meeting. The user asks for a refund in most cases.', 'Hi, thank you for your time today.', '普通中文回答。'])
-    assert.equal(core.withoutLeakedThought(fine), undefined, fine)
+  assert.equal(core.withoutLeakedThought('写一篇小红书', leaked), '我用阿哲的案例来写，发布前你再核对一下。')
+  assert.equal(core.withoutLeakedThought('写一篇小红书', leaked.split('\n\n')[1]), '')
+  assert.equal(core.withoutLeakedThought('把这段翻译成英文', leaked), undefined)
+  for (const fine of ['译文如下：\n\nPer the rules, this decision is not final.\n\n共 1 条', '好的：\n\nWe need to read the contract. The user asks for a refund in most cases.', '普通中文回答。'])
+    assert.equal(core.withoutLeakedThought('帮我处理一下', fine), undefined, fine)
 }

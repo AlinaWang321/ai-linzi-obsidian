@@ -374,12 +374,12 @@ assert.match(core.vaultBatchUnreadDisclosure(two), /只基于 1 份太长、只�
 assert.match(core.vaultBatchUnreadDisclosure(core.markVaultBatchRead({ ...two, candidatePaths: [...two.candidatePaths, 'a/丙.md'] }, { snapshot: { path: 'a/乙.md', mtime: 1, size: 1 }, nextOffset: null }, Date.now())), /只基于已经读完的 1 份文件，和 1 份太长/)
 // “在某某里加一条”：库里有这个名字的笔记才算改笔记；明说任务、客户管理的照旧走云端。
 {
-  const titles = ['明年的三件事', '何姐_跟进', '产品与价格', '选题库', '林岚_咨询记录', 'AI']
+  const titles = ['明年的三件事', '何姐_跟进', '产品与价格', '选题库', '林岚_咨询记录', 'AI', '客户系统操作指南']
   for (const [q, want] of [
     ['在明年的三件事里加一条：每个月写四篇公众号', '明年的三件事'], ['在何姐的跟进里补一句：她先生同意了', '何姐_跟进'],
     ['她先生同意了，帮我在何姐跟进里补一句', '何姐_跟进'], ['产品与价格里，简历急诊改成 499', '产品与价格'],
     ['把选题库里“面试被问缺点怎么答”改成“写完了”', '选题库'], ['往林岚的咨询记录里加一段今天的情况', '林岚_咨询记录'],
-    ['在任务清单里加一条：给何姐发方案', undefined], ['在客户管理里给何姐补一句：她先生同意了', undefined], ['提醒我明天在选题库里加一条', undefined],
+    ['在任务清单里加一条：给何姐发方案', undefined], ['在客户管理里给何姐补一句：她先生同意了', undefined], ['提醒我明天在选题库里加一条', undefined], ['在客户系统里加一条跟进', undefined], ['在客户系统操作里加一条', undefined],
     ['给何姐记一笔成交 9800', undefined], ['在王老师的跟进里补一句：下周见', undefined], ['在AI里加一条', undefined], ['写一篇公众号，讲明年的三件事', undefined],
   ]) assert.equal(scene.namedNoteToEdit(q, titles), want, q)
 }

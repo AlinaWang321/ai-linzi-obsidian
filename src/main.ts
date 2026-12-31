@@ -303,8 +303,8 @@ import {
   answerHasNumber,
   endsWithFileErrand,
   isPromisedListOnly,
-  announcesLookup,
-  deniesRecord,
+  deniesNotes,
+  worthSecondLook,
   draftedFromSnippets,
   withoutLeakedThought,
   asksUserForContent,
@@ -502,8 +502,8 @@ interface AiLinziSettings {
   tokenSecretId: string
   /** 技能产出落盘的文件夹(相对 vault 根) */
   outputFolder: string
-  /** 「写东西前会先翻你的笔记」这句说明已经看过。 */
-  searchFirstNoticeSeen?: boolean
+  /** 「写东西前会先翻你的笔记」这句说明，哪个账号已经看过。 */
+  searchFirstNoticeSeen?: string
   /** 公众号一键配图使用的专属人偶参考图，只保存用户 Vault 内的路径 */
   illustrationCharacterReferencePath: string
   /** 选题雷达默认受众(跑一次后自动记住;历史key沿用defaultNiche兼容旧设置) */
@@ -2812,6 +2812,10 @@ export default class AiLinziPlugin extends Plugin {
     return this.capabilitiesCache?.data.features?.chat?.aiReadsFiles?.available === true
   }
 
+  accountNoCached(): string {
+    return this.capabilitiesCache?.data.studentNo ?? ''
+  }
+
   /** 云端已对这个账号打开「先翻笔记再写」。 */
   searchFirstCached(): boolean {
     return this.aiReadsFilesCached() && this.capabilitiesCache?.data.features?.chat?.searchFirst?.available === true
@@ -5017,6 +5021,7 @@ class ChatView extends ItemView {
           ? `已添加 ${attachmentCount} 个附件，点击更换`
           : '添加文件或图片（Pro）'
     this.authorizedContentBtn.toggleClass('is-active', attachmentCount > 0)
+    this.renderSearchFirstNotice()
     if (!isLongDocument && this.mode !== 'interview' && this.plugin.aiReadsFilesCached()) {
       this.renderSceneTags()
       return
@@ -5068,7 +5073,9 @@ class ChatView extends ItemView {
   private renderSearchFirstNotice(): void {
     const el = this.searchFirstNoticeEl
     if (!el) return
-    const show = this.plugin.searchFirstCached() && this.plugin.settings.searchFirstNoticeSeen !== true
+    const account = this.plugin.accountNoCached()
+    const show = this.mode !== 'interview' && !this.longDocumentPath && this.plugin.searchFirstCached() &&
+      this.plugin.settings.searchFirstNoticeSeen !== account
     el.toggle(show)
     if (!show || el.childElementCount > 0) return
     el.createSpan({
@@ -5076,7 +5083,8 @@ class ChatView extends ItemView {
     })
     const seen = el.createEl('button', { text: '知道了', attr: { type: 'button' } })
     seen.onclick = () => {
-      this.plugin.settings.searchFirstNoticeSeen = true
+      // 同一个库换账号登录，新账号也要看到一次。
+      this.plugin.settings.searchFirstNoticeSeen = this.plugin.accountNoCached()
       void this.plugin.saveSettings()
       el.hide()
     }
@@ -5084,7 +5092,6 @@ class ChatView extends ItemView {
 
   /** 输入框上方：AI 现在可以看哪几份。点 × 后由本机拦住，AI 读不到。 */
   private renderSceneTags(): void {
-    this.renderSearchFirstNotice()
     interface SceneTag { label: string; title: string; path?: string; tooltip: string; hint?: string; remove: () => void }
     const tags: SceneTag[] = []
     const seen = new Set<string>()
@@ -8037,6 +8044,10 @@ class ChatView extends ItemView {
     }
     let sceneReminded = false
     let leakReminded = false
+    let lookupNudged = false
+    let snippetNudged = false
+    let editsNamedNote = false
+    const searchFirst = (): boolean => Boolean(input.scene) && !batchMode && !input.localSkill && this.plugin.searchFirstCached()
     let countReminded = false
     let deferredReminders = 0
     let errandReminders = 0
@@ -9608,12 +9619,16 @@ class ChatView extends ItemView {
       // 旧门禁把标记当普通文字→强制要 Vault 方案→模型在本地瞎搜「CRM」直到撞
       // 轮次上限。标记本身就是模型对「本轮目的=云端写入」的判断，与意图来源无关。
       if (
-        round === 0 && nativeAvailable && !nativeChannelFailed && intent === 'auto' &&
-        isCloudToolsTurnRequest(lastText) && this.plugin.searchFirstCached() &&
+        searchFirst() && isCloudToolsTurnRequest(lastText) && !deniesNotes(input.question) && round < maxRounds - 1 &&
         namedNoteToEdit(input.question, this.app.vault.getMarkdownFiles().map((file) => file.basename))
       ) {
-        // 他说的就是库里那篇笔记，不是云端任务或客户管理。
+        // 他说的就是库里那篇笔记，不是云端任务或客户管理。文件引擎用不了时，退回常规通道去读那篇，也不写云端。
+        if (!nativeAvailable || nativeChannelFailed) {
+          pendingRetryReason = 'missing_tool_use'
+          continue
+        }
         lastText = VAULT_NATIVE_TURN_MARKER
+        editsNamedNote = true
       }
       if (isCloudToolsTurnRequest(lastText)) {
         const requiredSourceReads = requiredVaultReadsBeforeCloudTurn(input.question)
@@ -9696,7 +9711,7 @@ class ChatView extends ItemView {
       // 引擎失败则回到散文协议并强制工具纠正，绝不接受口头承诺。
       if (
         nativeAvailable &&
-        round === 0 &&
+        (round === 0 || editsNamedNote) &&
         intent === 'auto' &&
         !nativeChannelFailed &&
         isVaultNativeTurnRequest(lastText)
@@ -9957,14 +9972,15 @@ class ChatView extends ItemView {
           continue
         }
         // 把自己盘算下一步的英文漏进回答的：重来一次，再犯就只留前面写给用户的话。
-        const cleaned = input.scene && !plan.plan ? withoutLeakedThought(lastText) : undefined
+        const cleaned = input.scene && !plan.plan ? withoutLeakedThought(input.question, lastText) : undefined
         if (cleaned !== undefined) {
           if (!leakReminded && round < maxRounds - 1) {
             leakReminded = true
             pendingRetryReason = 'deferred_answer'
             continue
           }
-          if (cleaned) lastText = cleaned
+          if (!cleaned) throw new Error('AI 这次没有写出内容，请再发一次')
+          lastText = cleaned
         }
         if (intent === 'answer' || intent === 'auto') {
           // 只说“我先看一下”就停下的：整段都是这句最多提醒两次，只是收尾这样说提醒一次。
@@ -9973,14 +9989,19 @@ class ChatView extends ItemView {
           const errandLimit = !input.scene ? 0
             : isOnlyFileErrand(lastText) ? 2
             : endsWithFileErrand(lastText) || isPromisedListOnly(lastText) ||
-              (foundBefore && toolResults.length === 0 && asksUserForContent(lastText)) ||
-              (this.plugin.searchFirstCached() && toolResults.length === 0 && announcesLookup(lastText)) ? 1 : 0
+              (foundBefore && toolResults.length === 0 && asksUserForContent(lastText)) ? 1 : 0
+          // 写东西、问自己的事，却一次都没去库里找：让 AI 再判断一次，只问一次。
+          const secondLook = searchFirst() && !lookupNudged && !mutationAsk && !plan.plan && !taskContinuation &&
+            toolResults.length === 0 && !ledger.deliveredAnything() && round < maxRounds - 1 &&
+            worthSecondLook(input.question, lastText)
+          if (secondLook) {
+            lookupNudged = true
+            pendingRetryReason = 'search_first'
+            continue
+          }
           const flagged =
             vaultAutoAnswerRetryReason(lastText, toolResults.length > 0) ??
             vaultAnswerRetryReason(input.question, lastText) ??
-            // 一次都没去库里找，就说“我这里没有记录”。
-            (input.scene && !batchMode && toolResults.length === 0 && !sceneReminded && round < maxRounds - 1 &&
-              this.plugin.searchFirstCached() && deniesRecord(input.question, lastText) ? 'missing_tool_use' as const : undefined) ??
             (errandReminders < errandLimit && round < maxRounds - 1 ? 'deferred_answer' as const : undefined)
           if (errandLimit > 0) errandReminders += 1
           // AI 老实说“没看到这部分内容”的，催过两次还是这样就照原话给用户看，不再重试到报错。
@@ -10042,10 +10063,13 @@ class ChatView extends ItemView {
             namesCurrentNote(input.question) && !refusesCurrentNote(input.question) &&
             resolveCurrentNoteReference(input.question, false) !== 'none'
           // 搜到了、一份都没读全就动笔的，提醒一次先读；只问一件旧事、片段里就有答案的不催。
-          const snippetsOnly = this.plugin.searchFirstCached() && !batchMode && !toolBudgetExhausted &&
-            ledger.usedSearch() && !ledger.deliveredAnything() && !ledger.toReceipt().searchedNothing &&
-            draftedFromSnippets(input.question, lastText)
-          if ((claimed || skippedCurrent || overclaimed || snippetsOnly) && !sceneReminded && round < maxRounds - 1 && !toolBudgetExhausted) {
+          if (searchFirst() && !snippetNudged && !toolBudgetExhausted && round < maxRounds - 1 && !deniesNotes(input.question) &&
+            ledger.usedSearch() && !ledger.deliveredAnything() && draftedFromSnippets(input.question, lastText)) {
+            snippetNudged = true
+            pendingRetryReason = 'snippets_only'
+            continue
+          }
+          if ((claimed || skippedCurrent || overclaimed) && !sceneReminded && round < maxRounds - 1 && !toolBudgetExhausted) {
             sceneReminded = true
             pendingRetryReason = 'scene_unread'
             continue
