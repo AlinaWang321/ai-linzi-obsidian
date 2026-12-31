@@ -2812,6 +2812,12 @@ export default class AiLinziPlugin extends Plugin {
     return this.capabilitiesCache?.data.features?.chat?.aiReadsFiles?.available === true
   }
 
+  /** 设置文件被改坏时当作没人看过，不能让输入框打不开。 */
+  searchFirstNoticeSeenBy(): string[] {
+    const seen: unknown = this.settings.searchFirstNoticeSeen
+    return Array.isArray(seen) ? seen.filter((item): item is string => typeof item === 'string') : []
+  }
+
   accountNoCached(): string {
     return this.capabilitiesCache?.data.studentNo ?? ''
   }
@@ -5075,7 +5081,7 @@ class ChatView extends ItemView {
     if (!el) return
     const account = this.plugin.accountNoCached()
     const show = this.mode !== 'interview' && !this.longDocumentPath && this.plugin.searchFirstCached() &&
-      !this.plugin.settings.searchFirstNoticeSeen?.includes(account)
+      !this.plugin.searchFirstNoticeSeenBy().includes(account)
     el.toggle(show)
     if (!show || el.childElementCount > 0) return
     el.createSpan({
@@ -5084,7 +5090,7 @@ class ChatView extends ItemView {
     const seen = el.createEl('button', { text: '知道了', attr: { type: 'button' } })
     seen.onclick = () => {
       // 同一个库换账号登录，新账号也要看到一次。
-      this.plugin.settings.searchFirstNoticeSeen = [...(this.plugin.settings.searchFirstNoticeSeen ?? []), this.plugin.accountNoCached()].slice(-20)
+      this.plugin.settings.searchFirstNoticeSeen = [...this.plugin.searchFirstNoticeSeenBy(), this.plugin.accountNoCached()].slice(-20)
       void this.plugin.saveSettings()
       el.hide()
     }
