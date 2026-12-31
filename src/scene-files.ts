@@ -490,9 +490,8 @@ export function namedNoteToEdit(question: string, titles: string[]): string | un
   if (text.length > 400) return undefined
   const match = /(?:^|[,，。;；!！?？:：])(?:请|麻烦|帮我|你|再|顺便)*(?:在|往|给|把|将)?([^,，。;；!！?？:：]{2,24}?)(?:这篇|那篇|这份|那份)?(?:笔记|文档)?(?:里面|里边|里|中|后面|末尾|最后).{0,40}?(?:加|补|添|写上|写进|改成|改为|改一下|删掉|去掉|换成)/u.exec(text)
   if (!match) return undefined
-  // 只看他要写到哪里：“加一条：如何使用客户系统”里的客户系统是内容，不是去处。
-  const target = text.slice(0, match.index + match[0].length + 8).split(/[:：“"「]/u)[0]
-  if (/任务|待办|提醒我|客户管理|客户库|客户系统|管理系统|crm|工作台/iu.test(target)) return undefined
+  // 只看他要写到哪里：“加一条《客户管理入门》”里的客户管理是内容，不是去处。
+  if (/任务|待办|客户管理|客户库|客户系统|管理系统|crm|工作台/iu.test(match[1]) || /提醒我|设(?:一?个)?提醒|定时/u.test(text)) return undefined
   const key = titleKey(match[1])
   if (key.length < 3) return undefined
   // 名字要对得上。他没说日期、编号时，标题前面带日期、编号的也认；说了就必须一样（2026年计划 / 2025年计划）。

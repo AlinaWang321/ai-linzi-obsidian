@@ -21,18 +21,43 @@ export interface VaultSearchOptions {
   nowMs?: number
   /** 只供 Agent 明确调用 vault_search 使用；允许“小B”这类短代号，自动预扫仍保持四字门槛。 */
   explicit?: boolean
-  /** 先找再写：正文提到了这个词的也留着，不只留标题带这个词的；“十月”也能对上标题里的“2026-10”。 */
+  /** 先找再写：正文提到了要找的那个词的也留着，不只留标题带这个词的；“十月”也能对上标题里的“2026-10”。 */
   broad?: boolean
 }
 
 const HAN_MONTHS = ['一', '二', '三', '四', '五', '六', '七', '八', '九', '十', '十一', '十二']
+const MONTH = '(?:1[0-2]|0?[1-9]|十[一二]?|[一二三四五六七八九])'
+const MONTH_ASK = new RegExp(`(?<![\\d一二三四五六七八九十])(${MONTH})(?:月?份?([-~–—到至和、])(${MONTH}))?月(?!亮|饼|子|球|薪)`, 'gu')
 
-/** “十月哪篇文章”补上“10月 10”，“9月复盘”补上“09”，标题里写成 2026-10、2026-09 的才搜得到。 */
-export function withMonthDigits(query: string): string {
-  return query.replace(/(?<![\d十])(十[一二]?|[一二三四五六七八九]|1[0-2]|0?[1-9])月(?!亮|饼|子|球)/gu, (whole, raw: string) => {
-    const month = HAN_MONTHS.indexOf(raw) + 1 || Number(raw)
-    return `${whole} ${month}月 ${String(month).padStart(2, '0')} `
+/**
+ * 用户说“十月、10-11月”时，标题写成 2026-10、20261005、十月 的都对得上。
+ * 只认日期写法，“客户1010”不算；没提月份返回 undefined。
+ */
+export function monthMatcher(query: string): ((path: string) => boolean) | undefined {
+  const text = query.normalize('NFKC')
+  const toNumber = (raw: string): number => HAN_MONTHS.indexOf(raw) + 1 || Number(raw)
+  const months = new Set<number>()
+  for (const [, from, joint, to] of text.matchAll(MONTH_ASK)) {
+    const first = toNumber(from)
+    months.add(first)
+    if (!to) continue
+    const last = toNumber(to)
+    months.add(last)
+    if (!/[和、]/u.test(joint)) for (let month = first; month < last; month++) months.add(month)
+  }
+  if (months.size === 0) return undefined
+  const year = /(?<!\d)20\d{2}(?!\d)/u.exec(text)?.[0] ?? '(?:19|20)\\d{2}'
+  const patterns = [...months].map((month) => {
+    const two = String(month).padStart(2, '0')
+    return new RegExp(`${year}(?:${two}(?:\\d{2})?(?!\\d)|\\s*[-._/年]\\s*0?${month}(?!\\d))|(?<![\\d年])0?${month}月|(?<![一二三四五六七八九十])${HAN_MONTHS[month - 1]}月`, 'u')
   })
+  return (path) => patterns.some((pattern) => pattern.test(path.normalize('NFKC')))
+}
+
+/** 用空格、标点隔开的完整词，不含拆出来的两个字；“谈薪技巧”拆出的“技巧”不能代表这次要找谁。 */
+export function wholeQueryWords(query: string): string[] {
+  return [...new Set(normalizeText(query).split(/[^\p{L}\p{N}]+/u))]
+    .filter((word) => word.length >= 2 && !GENERIC_QUERY_WORDS.has(word))
 }
 
 export interface VaultSearchResult {
@@ -418,6 +443,14 @@ export function searchVaultDocuments(
     return pathCount > 0 && pathCount <= Math.max(2, Math.ceil(eligible.length * 0.01))
   })
 
+  const broad: BroadSearch | undefined = options.broad
+    ? {
+        // 不看出现几次：一位客户有几十篇笔记时，名字就不算稀有词了，照样要对得上。
+        words: wholeQueryWords(query).filter((word) => !monthMatcher(word) &&
+          prepared.some((doc) => doc.title.includes(word) || doc.path.includes(word))),
+        inMonth: monthMatcher(query),
+      }
+    : undefined
   const ranked = prepared
     .map((doc) =>
       scoreDocument(
@@ -428,7 +461,7 @@ export function searchVaultDocuments(
         eligible.length,
         rarePathTerms,
         querySignals,
-        options.broad === true,
+        broad,
       ),
     )
     .filter((item): item is ScoredDocument => Boolean(item && item.score >= 2.2))
@@ -445,6 +478,7 @@ export function searchVaultDocuments(
       item.doc.text,
       terms,
       Math.min(maxExcerptChars, remaining),
+      Boolean(broad),
     ).slice(0, remaining)
     if (!excerpt) continue
     results.push({
@@ -487,10 +521,10 @@ function prepareDocument(doc: VaultSearchDocument): PreparedDocument {
   }
 }
 
-function rarestOf(terms: string[], docFrequency: Map<string, number>): string[] {
-  const counts = terms.map((term) => docFrequency.get(term) ?? 0)
-  const least = Math.min(...counts)
-  return terms.filter((_, index) => counts[index] === least)
+/** 先找再写才有：标题里出现过的完整词，和用户说的月份。 */
+interface BroadSearch {
+  words: string[]
+  inMonth?: (path: string) => boolean
 }
 
 function scoreDocument(
@@ -501,11 +535,14 @@ function scoreDocument(
   totalDocs: number,
   rarePathTerms: string[],
   querySignals: QuerySignals,
-  broad = false,
+  broad?: BroadSearch,
 ): ScoredDocument | null {
   const { doc, title, path, headings, body } = prepared
   let score = 0
   let matchedTerms = 0
+  // 标题里出现过的完整词都要提到才算：搜“林岚 谈薪”“林岚 十月”，别的客户的记录不算。
+  const mentionsAll = Boolean(broad?.words.every((word) => path.includes(word) || body.includes(word)))
+  const monthHit = mentionsAll && broad?.inMonth?.(doc.path) === true
 
   if (queryPhrase.length >= 3) {
     if (title.includes(queryPhrase)) score += 36
@@ -534,9 +571,9 @@ function scoreDocument(
     ).length
     if (rarePathMatches > 0) score += 180
     // 只留标题带这个词的，会把正文写着“陪跑涨到 12800”的价格笔记整篇丢掉（2026-12-31 真机跑出来的）。
-    // 要提到的是其中最少见的那个词：搜“林岚 谈薪”，只提到谈薪的别的客户仍然不留。
-    else if (!broad || !rarestOf(rarePathTerms, docFrequency).some((term) => body.includes(term))) score -= 40
+    else if (!monthHit && !(mentionsAll && broad?.words.length)) score -= 40
   }
+  if (monthHit) score += 60
   if (querySignals.todayOrLatest) {
     if (querySignals.localDateTokens.some((token) => path.includes(token))) {
       score += 520
@@ -603,7 +640,7 @@ function isRecent(mtime: number | undefined, nowMs: number, days: number): boole
   return age >= 0 && age <= days * 24 * 60 * 60 * 1_000
 }
 
-function buildExcerpt(text: string, terms: string[], maxChars: number): string {
+function buildExcerpt(text: string, terms: string[], maxChars: number, hitFirst = false): string {
   if (maxChars < 80) return ''
   const cleaned = text.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, '').trim()
   if (!cleaned) return ''
@@ -625,6 +662,15 @@ function buildExcerpt(text: string, terms: string[], maxChars: number): string {
     }
   }
 
+  if (hitFirst && (blocks[bestIndex]?.length ?? 0) <= maxChars) {
+    // 片段短了，先保住写着关键词的那段，再看放不放得下前后两段。
+    let excerpt = blocks[bestIndex] ?? ''
+    const before = blocks[bestIndex - 1]
+    const after = blocks[bestIndex + 1]
+    if (before && before.length + 2 + excerpt.length <= maxChars) excerpt = `${before}\n\n${excerpt}`
+    if (after && after.length + 2 + excerpt.length <= maxChars) excerpt = `${excerpt}\n\n${after}`
+    return excerpt
+  }
   const selected: string[] = []
   for (let index = Math.max(0, bestIndex - 1); index < blocks.length; index++) {
     const candidate = selected.length === 0

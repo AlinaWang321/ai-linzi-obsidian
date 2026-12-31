@@ -303,7 +303,10 @@ import {
   answerHasNumber,
   endsWithFileErrand,
   isPromisedListOnly,
+  asksForDraft,
+  deliversProtocol,
   deniesNotes,
+  withoutHonestDenial,
   worthSecondLook,
   draftedFromSnippets,
   withoutLeakedThought,
@@ -4205,6 +4208,9 @@ class ChatView extends ItemView {
     ).open()
   }
 
+  /** 这一轮的搜索要不要放宽；批量处理的清单、本地 Skill 的范围都由搜索结果来，照旧不放宽。 */
+  private broadSearchTurn = false
+
   /** 传给所有本机读取的总闸；读的是实时名单，发送途中点 × 也立即生效。 */
   private readonly vaultAccess: VaultReadAccess = {
     isDenied: (path) => this.isExcluded(path),
@@ -4213,8 +4219,7 @@ class ChatView extends ItemView {
       return [...this.excludedPaths.keys()].find((path) => path.startsWith(`${root}/`))
     },
     limitNotes: () => this.plugin.aiReadsFilesCached(),
-    // 批量处理的文件清单由搜索结果来，放宽会混进不相干的，照旧。
-    broadSearch: () => this.plugin.searchFirstCached() && !this.pendingVaultTask?.batch,
+    broadSearch: () => this.broadSearchTurn,
   }
 
   private isExcluded(path: string): boolean {
@@ -8069,6 +8074,7 @@ class ChatView extends ItemView {
       this.pendingVaultTask?.batch && isVaultTaskContinuation(input.question),
     )
     const batchMode = requestedBatchMode || continuingStoredBatch
+    this.broadSearchTurn = searchFirst() && !input.localSkillContext
     const maxRounds = batchMode ? VAULT_AGENT_BATCH_MAX_ROUNDS : VAULT_AGENT_MAX_ROUNDS
     let toolResults: VaultAgentToolResult[] = []
     const sources: VaultMessageSource[] = []
@@ -9426,6 +9432,9 @@ class ChatView extends ItemView {
         streamed = await this.sendStreaming(
           input.noteContext, input.authorizedContent, undefined, undefined, [], false, false,
           request, undefined, contextModeNow(), input.signal,
+          // 只搜过、还没读正文就写的稿子也会被退回，同样先不显示。
+          searchFirst() && !snippetNudged && !mutationAsk && !deniesNotes(input.question) &&
+            ledger.usedSearch() && !ledger.deliveredAnything() && asksForDraft(input.question),
         )
       } catch (error) {
         if (isAbortError(error) || input.signal?.aborted) throw error
@@ -10002,10 +10011,8 @@ class ChatView extends ItemView {
             : endsWithFileErrand(lastText) || isPromisedListOnly(lastText) ||
               (foundBefore && toolResults.length === 0 && asksUserForContent(lastText)) ? 1 : 0
           // 写东西、问自己的事，却一次都没去库里找：让 AI 再判断一次，只问一次。
-          const secondLook = searchFirst() && !lookupNudged && !mutationAsk && !plan.plan && !taskContinuation &&
+          const secondLook = searchFirst() && !lookupNudged && !deliversProtocol(lastText) && !mutationAsk && !plan.plan && !taskContinuation &&
             toolResults.length === 0 && !ledger.deliveredAnything() && round < maxRounds - 2 &&
-            // 已经给出生图、整理方案这类完整协议的，是在办事，不退回。
-            !/<<<(?!\s*推荐技能)/u.test(lastText) &&
             worthSecondLook(input.question, lastText)
           if (secondLook) {
             lookupNudged = true
@@ -10014,7 +10021,10 @@ class ChatView extends ItemView {
           }
           const flagged =
             // 他说了不看笔记，AI 如实回一句“没有读取你的笔记”，不算说错。
-            (input.scene && !mutationAsk && deniesNotes(input.question) ? undefined : vaultAutoAnswerRetryReason(lastText, toolResults.length > 0)) ??
+            vaultAutoAnswerRetryReason(
+              searchFirst() && !mutationAsk && deniesNotes(input.question) ? withoutHonestDenial(lastText) : lastText,
+              toolResults.length > 0,
+            ) ??
             vaultAnswerRetryReason(input.question, lastText) ??
             (errandReminders < errandLimit && round < maxRounds - 1 ? 'deferred_answer' as const : undefined)
           if (errandLimit > 0 && flagged === 'deferred_answer') errandReminders += 1
@@ -10077,7 +10087,7 @@ class ChatView extends ItemView {
             namesCurrentNote(input.question) && !refusesCurrentNote(input.question) &&
             resolveCurrentNoteReference(input.question, false) !== 'none'
           // 搜到了、一份都没读全就动笔的，提醒一次先读；只问一件旧事、片段里就有答案的不催。
-          if (searchFirst() && !snippetNudged && !toolBudgetExhausted && round < maxRounds - 2 && !deniesNotes(input.question) &&
+          if (searchFirst() && !snippetNudged && !toolBudgetExhausted && !deliversProtocol(lastText) && round < maxRounds - 2 && !deniesNotes(input.question) &&
             ledger.usedSearch() && !ledger.deliveredAnything() && draftedFromSnippets(input.question, lastText)) {
             snippetNudged = true
             pendingRetryReason = 'snippets_only'

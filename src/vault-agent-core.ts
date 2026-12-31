@@ -2025,8 +2025,23 @@ export function isOnlyFileErrand(answer: string): boolean {
 /** “不要看我的笔记”“只根据这次对话回答”：说了就不再催着去找。 */
 export function deniesNotes(question: string): boolean {
   const text = question.normalize('NFKC').replace(/\s+/g, '')
-  return /(?:不要|别|不用|不必|无需|不准|不许|不想|不看|不读|不翻|不查|不参考|不结合)(?!忘|漏|落)[^,，。;；!?]{0,14}(?:笔记|资料|文件|库|档案|文档|记录)/u.test(text) ||
+  // 否定的要是“读、看、用”这个动作：“不看好这份文件”“不要修改文件，只读笔记”都不是不让看。
+  return /(?<![要看读用能])(?:不要|别|不必|无需|不准|不许|不想|不需要|不用|不)(?!忘|漏|落|只|光|仅)(?:再|去|来|先|给我|帮我|拿|乱|随便){0,2}(?:看(?!好|重|错|漏|清|懂|透)|读|翻(?!译)|查|搜索?|找|访问|打开|参考|结合|引用|套用|使用|用(?=我|这|那|任何|其他|别的|本地|旧|以前|笔记|资料|文件|库|档案|文档|记录))[^,，。;；!?]{0,12}(?:笔记|资料|文件|库|档案|文档|记录)/u.test(text) ||
+    /(?:不用|不需要|无需|不必)(?:我的?|这些|那些|任何)?(?:笔记|资料|档案|文档|记录)/u.test(text) ||
     /只(?:根据|用|按|看)[^,，。;；!?]{0,12}(?:对话|聊天|我(?:给|发|贴|说)|这段|下面)/u.test(text)
+}
+
+/** 去掉“这次没有读取你的笔记”这种如实说明，剩下的照样查有没有谎称读过、写过。 */
+export function withoutHonestDenial(answer: string): string {
+  return (answer.match(/[^。！!?？\n]+[。！!?？\n]*/gu) ?? [])
+    .filter((sentence) => /已经|刚刚|已(?:更新|写入|保存|修改|读)/u.test(sentence) ||
+      !/(?:没有?|未|不会|不)(?:再|去)?(?:读取?|看|查看|翻|搜索?|查|打开|访问|参考|使用|用)[^。！!?？\n]{0,24}(?:笔记|资料|文件|库|档案|文档|记录)/u.test(sentence))
+    .join('')
+}
+
+/** 回答里带着生图、整理方案这类要插件去办的协议；只是推荐技能的不算。 */
+export function deliversProtocol(answer: string): boolean {
+  return /<<<(?!\s*推荐技能)/u.test(answer)
 }
 
 /** 短回答里说“我先找找有没有相关记录”“我先找一下你之前的内容”。调用方确认过一次都没找，才算没做完。 */
@@ -2079,9 +2094,9 @@ export function draftedFromSnippets(question: string, answer: string): boolean {
 
 /**
  * AI 偶尔把自己盘算下一步的英文漏进回答（“user asks… Must call read_note… tool call”）。
- * 至少要提到一次内部工具，光有 per the rules、not final 这类普通英文不算；他要的就是英文时也不管。
+ * 必须出现内部工具名，光有 tool call、per the rules、not final 这类普通英文不算；他要的就是英文时也不管。
  */
-const LEAKED_TOOL = /\bread_note\b|\bvault_search\b|\bvault read\b|\btool calls?\b(?=[^]*\b(?:must call|not final|per rules)\b)|\b(?:must call|not final|per rules)\b(?=[^]*\btool calls?\b)/iu
+const LEAKED_TOOL = /\bread_note\b|\bvault_search\b|\bvault read\b/iu
 const LEAKED_ASIDE = /\buser (?:asks|wants|asked|said)\b|\bneed (?:vault |to )?(?:read|call|search)\b|\bmust call\b|\bper (?:the )?rules\b|\bnot final\b/giu
 export function withoutLeakedThought(question: string, answer: string): string | undefined {
   if (/英文|英语|翻译|english|translate/iu.test(question) || (question.match(/[a-z]/giu)?.length ?? 0) > question.length * 0.4) return undefined

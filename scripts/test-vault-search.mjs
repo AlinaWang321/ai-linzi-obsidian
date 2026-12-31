@@ -319,11 +319,44 @@ assert.doesNotMatch(styles, /ai-linzi-vault-source-link/)
   assert.deepEqual(names('陪跑 涨价', { broad: true }), ['陪跑服务流程.md', '产品与价格.md'])
   assert.deepEqual(names('林岚 谈薪', { broad: true }), ['林岚_咨询记录.md', '谈薪话术.md'], '讲方法的可以，别的客户不能跟着出来')
   assert.deepEqual(names('林岚 咨询', { broad: true }), names('林岚 咨询'), '和放宽前一样，不多带')
-  assert.equal(core.withMonthDigits('十月哪篇文章').includes('10月 10'), true)
-  assert.equal(core.withMonthDigits('9月复盘').includes(' 09 '), true)
-  for (const same of ['三个月陪跑', '这个月', '月饼', '10月亮', '三月亮']) assert.equal(core.withMonthDigits(same), same, same)
-  assert.equal(names(core.withMonthDigits('十月 文章 咨询'), { broad: true })[0], '2026-10 复盘.md')
+  const crowded = [
+    ...vault,
+    note('客户/林岚_跟进.md', '林岚回了消息。'),
+    note('方法/写作技巧.md', '先写故事。'),
+    note('客户/何姐_咨询记录.md', '何姐想学习谈薪技巧。'),
+  ]
+  const crowdedNames = (query, broad) => core.searchVaultDocuments(query, crowded, { explicit: true, maxSources: 10, broad }).map((r) => r.filename)
+  for (const query of ['林岚 十月', '林岚 谈薪技巧', '林岚 谈薪', '林岚 写作技巧', '林岚 咨询', '何姐 谈薪']) {
+    assert.deepEqual(crowdedNames(query, true), crowdedNames(query, false), `${query}：带人名的，放宽前后一样`)
+  }
+  assert.ok(names('十月 文章 咨询', { broad: true }).includes('2026-10 复盘.md'))
+  assert.equal(names('十月 收入', { broad: true })[0], '2026-10 复盘.md')
+  const dated = [...crowded, note('客户/2026-10-05 周启明咨询.md', '周启明聊了转行。'), note('客户/2026-10-06 林岚咨询.md', '林岚聊了谈薪。')]
+  assert.equal(core.searchVaultDocuments('林岚 十月', dated, { explicit: true, broad: true }).some((r) => r.filename.includes('周启明')), false, '日期对上也不能带出别的客户')
+  const inMonth = (query, path) => core.monthMatcher(query)?.(path)
+  for (const [query, path, want] of [
+    ['十月哪篇文章', '复盘/2026-10 复盘.md', true], ['十月份的复盘', '客户1010.md', false], ['10-11月', '2026-10 复盘.md', true], ['10-11月', '20261105 周会.md', true],
+    ['10到12月', '2026.11.03.md', true], ['三月底', '2026-03-28.md', true], ['三月底', '2026-13.md', false], ['一月', '2026-11.md', false], ['九月', '九月总结.md', true],
+    ['2026年10月', '2025-10 复盘.md', false], ['2026年10月', '2026-10 复盘.md', true], ['一月', '十一月总结.md', false], ['1月', '11月.md', false],
+  ]) assert.equal(inMonth(query, path), want, `${query} / ${path}`)
+  for (const none of ['二十月', '三个月陪跑', '这个月', '三月亮', '月薪', '一月薪水']) assert.equal(core.monthMatcher(none), undefined, none)
+  const long = { path: '产品/长文.md', filename: '长文.md', text: `${'前'.repeat(1100)}\n\n${'字'.repeat(190)}陪跑费用` }
+  const short = { explicit: true, maxExcerptChars: 1200, maxTotalChars: 8000 }
+  assert.match(core.searchVaultDocuments('陪跑费用', [long], { ...short, broad: true })[0].excerpt, /陪跑费用/, '片段短了也要带着写了关键词的那段')
 }
 assert.match(localSearch, /isConsultationCountQuestion\(query/, '数场次照用户原话算，不用补过月份的')
+{
+  // 经过真的索引：正文只有“陪跑涨到 12800”，没有“涨价”两个字，也要能当候选。
+  const built = await build({ entryPoints: ['src/vault-index-core.ts'], bundle: true, platform: 'node', format: 'esm', write: false })
+  const index = await import(`data:text/javascript;base64,${Buffer.from(built.outputFiles[0].text).toString('base64')}`)
+  const record = (text) => ({ state: 'ready', bloom: index.buildVaultIndexBloom(text) })
+  assert.equal(index.vaultIndexContentScore(record('陪跑涨到 12800'), '陪跑 涨价'), 0, '开关关着时和以前一样')
+  assert.ok(index.vaultIndexContentScore(record('陪跑涨到 12800'), '陪跑 涨价', true) > 0)
+  assert.equal(index.vaultIndexContentScore(record('今天买菜做饭'), '陪跑 涨价', true), 0)
+  assert.equal(index.vaultIndexContentScore(record('今天买菜做饭'), 'chatgpt 用法说明', true), 0)
+  for (const [body, words] of [['十月复盘', '十月'], ['十月发生过', '十月'], ['三月底', '三月底']]) {
+    assert.equal(index.vaultIndexContentScore(record(body), words, true), index.vaultIndexContentScore(record(body), words), '提月份不能让原来搜得到的消失')
+  }
+}
 
 console.log('vault search tests passed')

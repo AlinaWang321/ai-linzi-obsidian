@@ -5,9 +5,9 @@ import {
   isConsultationSummaryPath,
   isPathInsideFolder,
   isVaultSearchPathExcluded,
+  monthMatcher,
   searchVaultDocuments,
   shouldSearchVault,
-  withMonthDigits,
   type VaultSearchDocument,
   type VaultLocalFact,
   type VaultSearchOptions,
@@ -382,7 +382,6 @@ export class LocalVaultSearch {
     options: VaultSearchOptions,
     explicit: boolean,
   ): Promise<LocalVaultSearchResponse> {
-    const searchQuery = options.broad ? withMonthDigits(query) : query
     // 寒暄不触发索引。第一次真正的文件检索才在本机激活索引；
     // 之后由 Vault 文件事件低速增量维护，普通对话不会触发整库正文扫描。
     if (!explicit && !shouldSearchVault(query)) return { results: [] }
@@ -439,10 +438,15 @@ export class LocalVaultSearch {
         ranked.set(candidate.path, Math.max(ranked.get(candidate.path) ?? 0, candidate.score))
       }
     }
-    mergeCandidates(rankVaultMetadataCandidates(searchQuery, metadata, options, 48))
+    mergeCandidates(rankVaultMetadataCandidates(query, metadata, options, 48))
     mergeCandidates(
-      rankVaultContentIndexCandidates(searchQuery, metadata, this.indexRecords, options, 64),
+      rankVaultContentIndexCandidates(query, metadata, this.indexRecords, options, 64),
     )
+
+    const inMonth = options.broad ? monthMatcher(query) : undefined
+    if (inMonth) {
+      for (const file of files) if (inMonth(file.path)) ranked.set(file.path, (ranked.get(file.path) ?? 0) + 20)
+    }
 
     // 新 Vault 第一次搜索时，不因后台索引尚未走完就直接说“没有”。前台最多补建
     // 一小批文字文件；剩余文件继续后台增量建立，工具结果会如实带出 pending 数。
@@ -457,7 +461,7 @@ export class LocalVaultSearch {
         .slice(0, FOREGROUND_INDEX_LIMIT)
       for (const file of foreground) await this.indexFile(file, false)
       mergeCandidates(
-        rankVaultContentIndexCandidates(searchQuery, metadata, this.indexRecords, options, 64),
+        rankVaultContentIndexCandidates(query, metadata, this.indexRecords, options, 64),
       )
     }
 
@@ -494,7 +498,7 @@ export class LocalVaultSearch {
       return { ...responseFromLocalFact(fact, options.maxSources), indexStatus: status() }
     }
     return {
-      results: searchVaultDocuments(searchQuery, availableDocuments, { ...options, explicit }),
+      results: searchVaultDocuments(query, availableDocuments, { ...options, explicit }),
       indexStatus: status(),
     }
   }
