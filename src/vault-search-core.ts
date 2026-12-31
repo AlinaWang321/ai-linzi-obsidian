@@ -21,6 +21,18 @@ export interface VaultSearchOptions {
   nowMs?: number
   /** 只供 Agent 明确调用 vault_search 使用；允许“小B”这类短代号，自动预扫仍保持四字门槛。 */
   explicit?: boolean
+  /** 先找再写：正文提到了这个词的也留着，不只留标题带这个词的；“十月”也能对上标题里的“2026-10”。 */
+  broad?: boolean
+}
+
+const HAN_MONTHS = ['一', '二', '三', '四', '五', '六', '七', '八', '九', '十', '十一', '十二']
+
+/** “十月哪篇文章”补上“10月 10”，“9月复盘”补上“09”，标题里写成 2026-10、2026-09 的才搜得到。 */
+export function withMonthDigits(query: string): string {
+  return query.replace(/(?<![\d十])(十[一二]?|[一二三四五六七八九]|1[0-2]|0?[1-9])月(?!亮|饼|子|球)/gu, (whole, raw: string) => {
+    const month = HAN_MONTHS.indexOf(raw) + 1 || Number(raw)
+    return `${whole} ${month}月 ${String(month).padStart(2, '0')} `
+  })
 }
 
 export interface VaultSearchResult {
@@ -416,6 +428,7 @@ export function searchVaultDocuments(
         eligible.length,
         rarePathTerms,
         querySignals,
+        options.broad === true,
       ),
     )
     .filter((item): item is ScoredDocument => Boolean(item && item.score >= 2.2))
@@ -474,6 +487,12 @@ function prepareDocument(doc: VaultSearchDocument): PreparedDocument {
   }
 }
 
+function rarestOf(terms: string[], docFrequency: Map<string, number>): string[] {
+  const counts = terms.map((term) => docFrequency.get(term) ?? 0)
+  const least = Math.min(...counts)
+  return terms.filter((_, index) => counts[index] === least)
+}
+
 function scoreDocument(
   prepared: PreparedDocument,
   terms: string[],
@@ -482,6 +501,7 @@ function scoreDocument(
   totalDocs: number,
   rarePathTerms: string[],
   querySignals: QuerySignals,
+  broad = false,
 ): ScoredDocument | null {
   const { doc, title, path, headings, body } = prepared
   let score = 0
@@ -513,7 +533,9 @@ function scoreDocument(
       (term) => title.includes(term) || path.includes(term),
     ).length
     if (rarePathMatches > 0) score += 180
-    else score -= 40
+    // 只留标题带这个词的，会把正文写着“陪跑涨到 12800”的价格笔记整篇丢掉（2026-12-31 真机跑出来的）。
+    // 要提到的是其中最少见的那个词：搜“林岚 谈薪”，只提到谈薪的别的客户仍然不留。
+    else if (!broad || !rarestOf(rarePathTerms, docFrequency).some((term) => body.includes(term))) score -= 40
   }
   if (querySignals.todayOrLatest) {
     if (querySignals.localDateTokens.some((token) => path.includes(token))) {

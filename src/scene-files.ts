@@ -132,6 +132,8 @@ export interface VaultReadAccess {
   deniedUnder?: (folder: string) => string | undefined
   /** 服务端打开新方式后，读取结果才附带“没读全”的说明；关闭时和旧版一致。 */
   limitNotes?: () => boolean
+  /** 先找再写打开后，搜索放宽一些，片段给短一些（只用来挑文件）。 */
+  broadSearch?: () => boolean
 }
 
 export const SCENE_MAX_FILES = 24

@@ -4213,6 +4213,8 @@ class ChatView extends ItemView {
       return [...this.excludedPaths.keys()].find((path) => path.startsWith(`${root}/`))
     },
     limitNotes: () => this.plugin.aiReadsFilesCached(),
+    // 批量处理的文件清单由搜索结果来，放宽会混进不相干的，照旧。
+    broadSearch: () => this.plugin.searchFirstCached() && !this.pendingVaultTask?.batch,
   }
 
   private isExcluded(path: string): boolean {

@@ -7,6 +7,7 @@ import {
   isVaultSearchPathExcluded,
   searchVaultDocuments,
   shouldSearchVault,
+  withMonthDigits,
   type VaultSearchDocument,
   type VaultLocalFact,
   type VaultSearchOptions,
@@ -381,6 +382,7 @@ export class LocalVaultSearch {
     options: VaultSearchOptions,
     explicit: boolean,
   ): Promise<LocalVaultSearchResponse> {
+    const searchQuery = options.broad ? withMonthDigits(query) : query
     // 寒暄不触发索引。第一次真正的文件检索才在本机激活索引；
     // 之后由 Vault 文件事件低速增量维护，普通对话不会触发整库正文扫描。
     if (!explicit && !shouldSearchVault(query)) return { results: [] }
@@ -437,9 +439,9 @@ export class LocalVaultSearch {
         ranked.set(candidate.path, Math.max(ranked.get(candidate.path) ?? 0, candidate.score))
       }
     }
-    mergeCandidates(rankVaultMetadataCandidates(query, metadata, options, 48))
+    mergeCandidates(rankVaultMetadataCandidates(searchQuery, metadata, options, 48))
     mergeCandidates(
-      rankVaultContentIndexCandidates(query, metadata, this.indexRecords, options, 64),
+      rankVaultContentIndexCandidates(searchQuery, metadata, this.indexRecords, options, 64),
     )
 
     // 新 Vault 第一次搜索时，不因后台索引尚未走完就直接说“没有”。前台最多补建
@@ -455,7 +457,7 @@ export class LocalVaultSearch {
         .slice(0, FOREGROUND_INDEX_LIMIT)
       for (const file of foreground) await this.indexFile(file, false)
       mergeCandidates(
-        rankVaultContentIndexCandidates(query, metadata, this.indexRecords, options, 64),
+        rankVaultContentIndexCandidates(searchQuery, metadata, this.indexRecords, options, 64),
       )
     }
 
@@ -492,7 +494,7 @@ export class LocalVaultSearch {
       return { ...responseFromLocalFact(fact, options.maxSources), indexStatus: status() }
     }
     return {
-      results: searchVaultDocuments(query, availableDocuments, { ...options, explicit }),
+      results: searchVaultDocuments(searchQuery, availableDocuments, { ...options, explicit }),
       indexStatus: status(),
     }
   }

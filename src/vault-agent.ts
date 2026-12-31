@@ -646,12 +646,15 @@ export class LocalVaultAgent {
         (readPolicy?.scope === 'whole-vault' && readPolicy.preferUserScope)
         ? skillContext?.allowedReadFolders
         : undefined
+      const broad = !skillContext && access?.broadSearch?.() === true
+      const limits = broad
+        ? { broad, maxExcerptChars: 1_200, maxTotalChars: 8_000 }
+        : { maxExcerptChars: 2_400, maxTotalChars: 12_000 }
       let searchedScope: 'specified-folder' | 'whole-vault' | 'whole-vault-fallback' =
         preferredFolders?.length ? 'specified-folder' : 'whole-vault'
       let response = await this.search.searchForAgent(query, {
         maxSources: maxResults,
-        maxExcerptChars: 2_400,
-        maxTotalChars: 12_000,
+        ...limits,
         excludedFolders: [this.localSkillsRoot()],
         includedFolders: preferredFolders,
         isDenied: access?.isDenied,
@@ -665,8 +668,7 @@ export class LocalVaultAgent {
       ) {
         response = await this.search.searchForAgent(query, {
           maxSources: maxResults,
-          maxExcerptChars: 2_400,
-          maxTotalChars: 12_000,
+          ...limits,
           excludedFolders: [this.localSkillsRoot()],
           isDenied: access?.isDenied,
         })

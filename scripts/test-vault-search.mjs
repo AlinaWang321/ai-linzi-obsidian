@@ -301,4 +301,29 @@ assert.doesNotMatch(
 )
 assert.doesNotMatch(styles, /ai-linzi-vault-source-link/)
 
+// 先找再写：正文提到这个词的不能因为标题没有就整篇丢掉；没提到的客户资料仍不能混进来。
+{
+  const note = (path, text) => ({ path, filename: path.split('/').at(-1), text })
+  const vault = [
+    note('产品/陪跑服务流程.md', '第 1 周定靶。'),
+    note('产品/产品与价格.md', '三个月陪跑：9800 元。明年 3 月起涨价到 12800。'),
+    note('复盘/2026-10 复盘.md', '《裁员后第一周》那篇带来 9 个咨询。'),
+    note('复盘/2026-09 复盘.md', '收入一般。'),
+    note('客户/林岚_咨询记录.md', '林岚想谈薪。'),
+    note('客户/周启明_咨询记录.md', '周启明想转行，也问过谈薪。'),
+    note('方法/谈薪话术.md', '谈薪先报区间。'),
+    ...Array.from({ length: 60 }, (_, i) => note(`生活/流水${i}.md`, '买菜做饭。')),
+  ]
+  const names = (query, options) => core.searchVaultDocuments(query, vault, { explicit: true, maxSources: 8, ...options }).map((r) => r.filename)
+  assert.deepEqual(names('陪跑 涨价'), ['陪跑服务流程.md'], '开关关着时和以前一样')
+  assert.deepEqual(names('陪跑 涨价', { broad: true }), ['陪跑服务流程.md', '产品与价格.md'])
+  assert.deepEqual(names('林岚 谈薪', { broad: true }), ['林岚_咨询记录.md', '谈薪话术.md'], '讲方法的可以，别的客户不能跟着出来')
+  assert.deepEqual(names('林岚 咨询', { broad: true }), names('林岚 咨询'), '和放宽前一样，不多带')
+  assert.equal(core.withMonthDigits('十月哪篇文章').includes('10月 10'), true)
+  assert.equal(core.withMonthDigits('9月复盘').includes(' 09 '), true)
+  for (const same of ['三个月陪跑', '这个月', '月饼', '10月亮', '三月亮']) assert.equal(core.withMonthDigits(same), same, same)
+  assert.equal(names(core.withMonthDigits('十月 文章 咨询'), { broad: true })[0], '2026-10 复盘.md')
+}
+assert.match(localSearch, /isConsultationCountQuestion\(query/, '数场次照用户原话算，不用补过月份的')
+
 console.log('vault search tests passed')
