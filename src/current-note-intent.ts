@@ -198,7 +198,9 @@ const PASTED_TEXT_MIN_CHARS = 800
 
 /** “不要用这篇、不用当前笔记”：只认否定词紧跟着“用”和笔记，不碰“不要用太正式的语气改这篇”。 */
 const REFUSES_CURRENT_NOTE = new RegExp(
-  `(?:(?:不要|别|不得|不必|无需|不用|先别|先不)(?:再)?(?:用|使用|看|管|参考|读)?(?:到|上|我)?${CURRENT_NOTE_SOURCE})`, 'u')
+  `(?:(?:不要|别|不得|不必|无需|不用|先别|先不)(?:再)?(?:用|使用|看|管|参考|读)?(?:到|上|我)?${CURRENT_NOTE_SOURCE}` +
+    // “当前笔记不要用，……”：后面必须断句，免得把“这篇笔记不要用太正式的语气”当成不用这篇。
+    `|${CURRENT_NOTE_SOURCE}(?:就|先|都)?(?:不要|别|不必|无需|不用)(?:再)?(?:用|使用|看|管|参考|读|带)(?:了|啦|它|上)?(?=$|[,，。.！!？?；;]))`, 'u')
 
 export function refusesCurrentNote(text: string): boolean {
   return REFUSES_CURRENT_NOTE.test(text.normalize('NFKC').replace(/\s+/g, ''))

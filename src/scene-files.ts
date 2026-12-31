@@ -40,11 +40,18 @@ export interface LastSourcedTurn {
 /**
  * 搜索会顺带搜出别的客户。没读正文、答案里也没提到的，和这条回答无关，不能让下一句“这个客户”指到他身上。
  */
+const GENERIC_TITLE_WORDS =
+  /咨询|记录|笔记|复盘|方案|计划|总结|跟进|档案|客户|学员|老师|会议|纪要|逐字稿|文档|资料|大纲|草稿|模板|清单|内容|文章|课程|产品|第?[一二三四五六七八九十\d]+[次期版篇场份节月日年]?/gu
+
 export function sourcesBehindAnswer<T extends { path: string; kind?: string }>(sources: T[], answer: string): T[] {
   return sources.filter((source) => {
     if (source.kind !== undefined && source.kind !== 'search') return true
-    const names = sceneFileTitle(source.path).split(/[\s_\-—·、，（）()【】[\]]+/u).filter((name) => name.length >= 2)
-    return names.some((name) => answer.includes(name))
+    const title = sceneFileTitle(source.path)
+    // “咨询记录”这种谁的文件名里都有的词，提到了也说明不了是哪一位。
+    return answer.includes(title) && title.replace(GENERIC_TITLE_WORDS, '').trim().length > 0 ||
+      answer.includes(`《${title}》`) ||
+      title.split(/[\s_\-—·、，（）()【】[\]]+/u)
+        .some((name) => name.replace(GENERIC_TITLE_WORDS, '').trim().length >= 2 && answer.includes(name))
   })
 }
 
@@ -408,14 +415,19 @@ export function findOverclaimedRead(
   const sentences = answer.split(/[。！？!?\n]/u)
   return items.find((item) => {
     if (item.full || item.kind === 'inline') return false
-    const title = item.path ? sceneFileTitle(item.path) : item.title
+    const base = (one: { title: string; path?: string }) => (one.path ? sceneFileTitle(one.path) : one.title)
+    // 同名的几份要带上文件夹才算点名，读完甲的不能算成没读完乙的。
+    const title = items.some((other) => other !== item && base(other) === base(item)) ? item.title : base(item)
     if (title.length < 2) return false
     const claim = item.kind === 'search'
       ? /读了|读完|读过|看了|看完|看过|通读|全文|从头到尾/u
       : /读完|看完|通读|全文|从头到尾|完整(?:地)?(?:读|看)/u
     return sentences.some((sentence) => {
       const at = sentence.indexOf(title)
-      if (at < 0 || NOT_READ.test(sentence) || /片段|摘要|部分|开头|前面|前\s*[\d,，]+/u.test(sentence)) return false
+      if (at < 0 || NOT_READ.test(sentence)) return false
+      // 老实说了只看一部分的不算；“读完了《甲》，以下是摘要”不是在说只读了摘要。
+      if (/(?:只|仅|才)(?:是)?(?:看|读|搜)/u.test(sentence.slice(Math.max(0, at - 12), at))) return false
+      if (/^[》」”"]?(?:的|里|中)?(?:搜索(?:到的)?)?(?:片段|摘要|一?部分|开头|前面|前\s*[\d,，]+)/u.test(sentence.slice(at + title.length))) return false
       return claim.test(sentence.slice(Math.max(0, at - 16), at + title.length + 16))
     })
   })

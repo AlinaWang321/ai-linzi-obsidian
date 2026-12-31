@@ -191,7 +191,7 @@ assert.doesNotMatch(main, /openMarkdownFile\(lockedPath\)/)
 assert.doesNotMatch(main, /getLastOpenFiles\(\)/, '最近打开记录不能作为当前笔记授权')
 
 const { refusesCurrentNote } = await import(pathToFileURL(outfile).href)
-for (const no of ['不要用当前笔记，帮我写个方案', '不用这篇笔记，直接写', '别看这份文档，说说你的想法', '先别管当前笔记']) assert.equal(refusesCurrentNote(no), true, no)
-for (const yes of ['总结当前笔记', '改这篇文章，不要用太正式的语气', '这篇笔记不用太长', '帮我看看当前笔记，不要改动']) assert.equal(refusesCurrentNote(yes), false, yes)
+for (const no of ['不要用当前笔记，帮我写个方案', '不用这篇笔记，直接写', '别看这份文档，说说你的想法', '先别管当前笔记', '当前笔记不要用，帮我写方案', '这篇文章先别管，写条朋友圈']) assert.equal(refusesCurrentNote(no), true, no)
+for (const yes of ['总结当前笔记', '改这篇文章，不要用太正式的语气', '这篇笔记不用太长', '这篇笔记不要用太正式的语气', '帮我看看当前笔记，不要改动']) assert.equal(refusesCurrentNote(yes), false, yes)
 
 console.log('automatic current note intent tests passed')

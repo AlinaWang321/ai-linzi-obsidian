@@ -184,8 +184,14 @@ assert.deepEqual(scene.sourcesBehindAnswer([{ path: '客户/林岚_咨询记录.
   const items = [{ title: '甲方案', path: 'a/甲方案.md', kind: 'search' }, { title: '乙长文', path: 'a/乙长文.md', kind: 'read', full: false }, { title: '丙笔记', path: 'a/丙笔记.md', kind: 'read', full: true }]
   assert.equal(scene.findOverclaimedRead('我读完了《甲方案》。', items)?.title, '甲方案')
   assert.equal(scene.findOverclaimedRead('我通读了《乙长文》全文。', items)?.title, '乙长文')
-  for (const fine of ['我读完了《丙笔记》。', '我只看了《甲方案》的片段。', '我没有读《甲方案》。', '《甲方案》里提到报价。', '我读了《乙长文》前 2,000 字。', '我看了《乙长文》。']) assert.equal(scene.findOverclaimedRead(fine, items), undefined, fine)
+  assert.equal(scene.findOverclaimedRead('我读完了《乙长文》，以下是摘要。', items)?.title, '乙长文')
+  const twins = [{ title: '纪要（甲）', path: '甲/纪要.md', kind: 'read', full: true }, { title: '纪要（乙）', path: '乙/纪要.md', kind: 'search' }]
+  assert.equal(scene.findOverclaimedRead('我读完了《纪要（甲）》。', twins), undefined, '读完甲的，不算没读完乙的')
+  assert.equal(scene.findOverclaimedRead('我读完了《纪要（乙）》。', twins)?.title, '纪要（乙）')
+  for (const fine of ['我读完了《丙笔记》。', '我读完了《乙长文》的开头部分。', '我只看了《甲方案》的片段。', '我没有读《甲方案》。', '《甲方案》里提到报价。', '我读了《乙长文》前 2,000 字。', '我看了《乙长文》。']) assert.equal(scene.findOverclaimedRead(fine, items), undefined, fine)
 }
+assert.deepEqual(scene.sourcesBehindAnswer([{ path: '客户/林岚_咨询记录.md', kind: 'search' }, { path: '客户/周启明_咨询记录.md', kind: 'search' }], '从咨询记录看，林岚最担心没有作品集').map((x) => x.path), ['客户/林岚_咨询记录.md'], '通用词不能把别的客户带进来')
+assert.deepEqual(scene.sourcesBehindAnswer([{ path: '复盘/2026-10 复盘.md', kind: 'search' }], '《2026-10 复盘》里写了收入').length, 1)
 assert.equal(format([{ ...nothing, ok: false }]), '这次直接回答，没有读文件', '搜索报错不算找过')
 {
   const ledger = new receipt.ReadLedger()
