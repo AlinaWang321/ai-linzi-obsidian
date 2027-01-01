@@ -2885,9 +2885,18 @@ export default class AiLinziPlugin extends Plugin {
     }
   }
 
-  /** 技能按钮不能碰的：点过 × 的、插件和 Skill 的文件夹。找到以后被移走、改了名的也不发：旧路径上的规矩已经对不上了。 */
+  /**
+   * 技能按钮不能碰的：点过 × 的、插件和 Skill 的文件夹。
+   * 找到以后被移走、改了名，或者原位置换成了另一个文件的也不发：旧路径上的规矩已经对不上了。
+   */
   skillNotesBlocked(denied: (path: string) => boolean): (path: string) => boolean {
-    return (path) => !this.app.vault.getAbstractFileByPath(path) || this.vaultAgent.isProtected(path) || denied(path)
+    const seen = new Map<string, TAbstractFile>()
+    return (path) => {
+      const file = this.app.vault.getAbstractFileByPath(path)
+      if (!file || (seen.get(path) ?? file) !== file) return true
+      seen.set(path, file)
+      return this.vaultAgent.isProtected(path) || denied(path)
+    }
   }
 
   /** 技能做到一半切到别的对话、或者重启过：进度还是更新在发起它的那个对话里。 */
@@ -8899,6 +8908,8 @@ class ChatView extends ItemView {
             content: input.localSkill.content,
             entryTruncated: input.localSkill.entryTruncated,
             localExecutionEnabled: this.plugin.settings.localSkillExecutionEnabled,
+            // 告诉网站这一轮是在回答追问：做完要交保存方案，不能只写在回答里，也不能再问一遍。
+            ...(input.resumeQuestion && input.resumeQuestion.kind !== 'web-search' ? { answered: true } : {}),
             ...(input.noteContext
               ? {
                   source: {

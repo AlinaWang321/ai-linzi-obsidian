@@ -1111,6 +1111,8 @@ assert.match(mainSource, /view\.postSkillStatus\(text, undefined, false, undefin
 // 对话里带哪一份、锁定哪一份和 0.7.133 一样：2027-01-01 试过四种放宽，Codex 每轮都能找到让“继续改这篇”改错笔记的说法，全部撤回。
 // 要放宽，先把“锁定的是哪一篇”和“这一轮带不带正文”分成两件事存。
 assert.doesNotMatch(mainSource, /refusesNamedFile|pointsBeyondOpenNote|passageInMessage|answersInChat|readForReference/)
+assert.match(mainSource, /if \(!file \|\| \(seen\.get\(path\) \?\? file\) !== file\) return true/, '原位置换成了别的文件，已经读到的旧正文也不能发')
+assert.match(mainSource, /input\.resumeQuestion\.kind !== 'web-search' \? \{ answered: true \} : \{\}/, '告诉网站这一轮是在回答追问')
 // × 名单按对话记住：新对话还没说过话就不会存下来，做到一半切走，不能把点过 × 的那篇发出去。点、恢复都要记，漏一处就是旧名单。
 assert.equal((mainSource.match(/this\.excludedPaths\.(?:set|delete)\(/g) ?? []).length, 3)
 assert.match(mainSource, /this\.excludedPaths\.set\(key, [^\n]+\n\s*this\.rememberDenied\(\)/)
