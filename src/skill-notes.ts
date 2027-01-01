@@ -77,10 +77,8 @@ export function refusesOpenNote(request: string): boolean {
 }
 
 /** 说的就是要用打开的那一篇。“这篇文章写给新手”说的是要写的那篇，“别用这篇”是不要，都不算。 */
-export function pointsAtOpenNote(request: string, openTitle = ''): boolean {
-  // “只用这份《报价》”说的是《报价》，不是打开的这篇。
-  const said = request.replace(/(?:[这那本]一?[篇份])?\s*《([^《》]{1,80})》\s*(?:[这那本]一?[篇份])?/gu, (whole, title: string) => sameTitle(title, openTitle) ? whole : '《》')
-  return !refusesOpenNote(request) && clauses(said).some((part) => !NEGATED.test(part) && POINTS.test(part))
+export function pointsAtOpenNote(request: string): boolean {
+  return !refusesOpenNote(request) && clauses(request).some((part) => !NEGATED.test(part) && POINTS.test(part))
 }
 
 const titleKey = (text: string) => plain(text).replace(/\.md$/iu, '').toLocaleLowerCase()
@@ -104,24 +102,35 @@ export function mentionsRefusal(request: string): boolean {
 
 /** 说了只用什么，或者别的不要看。 */
 const saysOnly = (text: string) => clauses(text).some((part) => /(?:只|仅|光)(?:能|许|准|要|需|可以)?(?:用|看|读|参考|根据|结合|按|照|从|拿)/u.test(part) ||
-  (NEGATED.test(part) && /别的|其[他它]/u.test(part)))
+  (NEGATED.test(part) && /别的|其[他它余]|剩下/u.test(part)))
+/** 书名号里点的不是打开的这篇。 */
+const namesOther = (request: string, openTitle: string) =>
+  [...request.matchAll(/《([^《》]{1,80})》/gu)].some((hit) => !sameTitle(hit[1], openTitle))
 
 /** 点了另一篇的名字，或者说了只用什么：打开的这篇多半不在里面，先只给标题，AI 按他的话选中了才发正文。 */
 export function limitsToOthers(request: string, openTitle: string): boolean {
-  return saysOnly(request) || [...request.matchAll(/《([^《》]{1,80})》/gu)].some((hit) => !sameTitle(hit[1], openTitle))
+  return saysOnly(request) || namesOther(request, openTitle)
 }
 
 /** 用户补充的话接在原话后面；前后说得不一样，以最后说的为准。 */
 export const SUPPLEMENT = '\n\n补充：'
+/**
+ * 认定就是要用打开的这篇（'use'），正文会先给 AI 看、最后一定用上，所以宁可少认：
+ * “这份《报价》”“只用这篇，别的不看”里的“这”说不准是谁，就不认定，只给标题，由 AI 按原话选，选中了照样用得上。
+ */
 export function openNoteStance(request: string, openTitle = ''): 'use' | 'refuse' | undefined {
   const parts = request.split(SUPPLEMENT)
   for (const [index, part] of [...parts.entries()].reverse()) {
     if (refusesOpenNote(part)) return 'refuse'
-    // 补充时改口“只用……”，前一句的“根据当前笔记”就不算数了；说的是“打开的、当前的”才认定是打开的这篇，“这份报价”不一定。
-    if (index > 0 && saysOnly(part) && !/当前|打开|正在看/u.test(part)) return refusesAllNotes(part) ? 'refuse' : undefined
-    if (pointsAtOpenNote(part, openTitle)) return 'use'
+    const only = saysOnly(part)
+    if (pointsAtOpenNote(part)) {
+      const other = namesOther(part, openTitle)
+      const clear = /当前|打开|正在看/u.test(part) ? !(other && only) && !/(?:包括|连同?|以及)[^,，]{0,4}(?:当前|打开|正在看)/u.test(part) : !other && !(index > 0 && only)
+      return clear ? 'use' : undefined
+    }
     if (refusesAllNotes(part)) return 'refuse'
-    if (saysOnly(part)) return undefined
+    // 补充时改口“只用《报价》”，前一句的“根据当前笔记”就不算数了。
+    if (only) return undefined
   }
   return undefined
 }
