@@ -747,6 +747,8 @@ interface WireMessage {
   localSkillStatus?: boolean
   /** 「公众号写作」「选题雷达」按钮的进度条：只给人看，凡是往前数几条、取上一条回复的地方都当它不存在。 */
   buttonProgress?: boolean
+  /** 这一轮要改的文字是用户贴在话里的：读过的笔记只是参考，下一轮“继续改这段”不能把它当成原稿去改。 */
+  ownPassage?: boolean
   /** 可恢复的本机技能执行状态；重载后用于把孤儿“生成中”收口为明确失败。 */
   localSkillRun?: LocalSkillRunState
   /** 只保留用户本轮上传的图片名称；图片数据不写本机或云端历史。 */
@@ -4660,6 +4662,7 @@ class ChatView extends ItemView {
 
   private recentCurrentNotePath(): string | undefined {
     for (const message of this.talk().slice(-6).reverse()) {
+      if (message.ownPassage) return undefined
       const sources = message.vaultSources ?? []
       const path = selectLockedConversationSource(sources)
       if (!path) continue
@@ -6083,6 +6086,10 @@ class ChatView extends ItemView {
     if (this.sending) return
     const turnAbort = new AbortController()
     this.activeTurnAbort = turnAbort
+    // 0.7.133 里这种话不会去翻别的笔记，也就不会留下断点；新做法用完也不留，免得下一轮“继续，别看日记”把它自动再发一遍。
+    const turnStartedAt = Date.now()
+    const turnSessionId = this.sessionId
+    let newChatFlow = false
     this.sending = true
     this.restoreEpoch += 1
     const settled = this.trackTurn()
@@ -6537,11 +6544,14 @@ class ChatView extends ItemView {
         (localSkillTurnPolicy?.output ?? localSkill?.output ?? 'chat') === 'chat' &&
         // 上一轮还留着没确认的任务（“继续写，别看《日记》”这句里没再提要存）：照旧按原来的任务走。
         (Boolean(pendingVaultQuestion) || !this.pendingVaultTask) &&
+        // “帮我整理一份介绍”会被当成整理文件的任务，留下断点。
+        ![text, this.pendingVaultTask?.goal ?? ''].some((said) => detectVaultAgentIntent(said) === 'organize') &&
         !asksToSave(`${pendingVaultQuestion?.question.goal ?? ''}\n${this.pendingVaultTask?.goal ?? ''}\n${text}`)
       // 一篇都没打开、也没带附件，0.7.133 会在这里报“请先点开笔记”；要改的文字就贴在话里时，改成交给 Skill 看这句话本身。
       // 只管这一种：别的时候带哪一篇、锁定哪一篇都和 0.7.133 一样，少带一次，下一轮“继续改这篇”就会改到别的笔记上。
+      const passageGoesOn = answersInChat && this.talk().filter((message) => message.role === 'assistant').at(-1)?.ownPassage === true
       const passageInMessage = currentNoteRequested && !noteContext && answersInChat && atSend.nothingAttached &&
-        !singleIllustrationIntent && mayCarryOwnPassage(text)
+        !singleIllustrationIntent && (mayCarryOwnPassage(text) || passageGoesOn)
       if (currentNoteRequested && !noteContext && !passageInMessage) {
         throw new Error('没有读取到目标笔记。请先点开要处理的笔记，再重新发送这条要求。')
       }
@@ -6667,6 +6677,8 @@ class ChatView extends ItemView {
       // 直接把锁定正文交给模型；不能再让全库文件引擎按标题/关键词搜索，
       // 否则同名候选会反过来覆盖用户刚刚指明的来源。只有用户明确要求
       // 结合知识库、目录或其他资料时才扩大到 Vault 工具循环。
+      const beyondOpenNote = Boolean(noteContext) && answersInChat && pointsBeyondOpenNote(text, noteContext?.filename)
+      newChatFlow = passageInMessage || beyondOpenNote
       const currentNoteOnlyTurn = Boolean(
         noteContext &&
           !starterWithAttachments &&
@@ -6675,7 +6687,7 @@ class ChatView extends ItemView {
           !shouldSearchVaultBeyondCurrentNote(text) &&
           // 用着 Skill、又点名要别的笔记，成品只写在回答里：交给能找笔记的流程，当前这篇照样带着。
           // 要存文件的照旧只用当前这篇：那会留下待确认的任务，下一轮“继续写，别看《日记》”会把日记自动再发一遍。
-          !(answersInChat && pointsBeyondOpenNote(text, noteContext?.filename)) &&
+          !beyondOpenNote &&
           (
             !localSkill ||
             (
@@ -7017,6 +7029,7 @@ class ChatView extends ItemView {
         role: 'assistant',
         parts: [{ type: 'text', text: visibleAnswer }],
         vaultSources: answerSources,
+        ...(passageInMessage || (passageGoesOn && !noteContext) ? { ownPassage: true } : {}),
         openNotePath: aiReadsFiles && answerSources?.length ? atSend.currentPath ?? '' : undefined,
         readReceipt: aiReadsFiles
           ? { ...(answer.startsWith('⚠️') ? { hidden: true as const } : {}), ...ledger.toReceipt() }
@@ -7137,6 +7150,11 @@ class ChatView extends ItemView {
       }
       if (options.localSkillChoiceOfferId && !stopped) throw e
     } finally {
+      if (newChatFlow && this.sessionId === turnSessionId && this.pendingVaultTask && this.pendingVaultTask.createdAt >= turnStartedAt) {
+        this.vaultBatchToolResults.delete(this.pendingVaultTask.id)
+        this.pendingVaultTask = null
+        void this.persistNow()
+      }
       this.sending = false
       if (this.activeTurnAbort === turnAbort) this.activeTurnAbort = null
       this.activeTurnLedger = null

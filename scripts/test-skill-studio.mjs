@@ -1111,7 +1111,10 @@ assert.match(mainSource, /view\.postSkillStatus\(text, undefined, false, undefin
 assert.doesNotMatch(mainSource, /refusesNamedFile/)
 // 开着笔记又点名别的：只在聊天里交稿时才去找；要存文件的和 0.7.133 一样。
 assert.match(mainSource, /\(Boolean\(pendingVaultQuestion\) \|\| !this\.pendingVaultTask\) &&/, '还留着没确认的存文件任务时，不按聊天交稿处理')
-assert.match(mainSource, /!\(answersInChat && pointsBeyondOpenNote\(text, noteContext\?\.filename\)\) &&/)
+assert.match(mainSource, /const beyondOpenNote = Boolean\(noteContext\) && answersInChat && pointsBeyondOpenNote\(text, noteContext\?\.filename\)/)
+assert.match(mainSource, /\.some\(\(said\) => detectVaultAgentIntent\(said\) === 'organize'\) &&\s*!asksToSave/, '“帮我整理一份”会被当成整理文件，照旧走原流程')
+assert.match(mainSource, /if \(newChatFlow && this\.sessionId === turnSessionId && this\.pendingVaultTask && this\.pendingVaultTask\.createdAt >= turnStartedAt\)/, '新做法用完不留断点')
+assert.match(mainSource, /if \(message\.ownPassage\) return undefined\s*const sources = message\.vaultSources/, '参考过的笔记不能变成要改的原稿')
 // 正式版不会带出去的正文，新规则也不能带：经营周报不放开；只是说不用打开的那篇时，不改成按文件名找另一份。
 assert.match(mainSource, /nothingAttached: this\.authorizedContentPaths\.length === 0 && this\.uploadedSpreadsheetAttachments\.length === 0 &&\s*!this\.longDocumentPath && imageAttachments\.length === 0/)
 assert.match(mainSource, /localSkillHasPrimaryInput \|\| skillUpdaterTurn\s*\? undefined\s*:\s*await this\.authorizedContentContext/)
@@ -1265,7 +1268,7 @@ assert.match(
 )
 assert.match(
   runSendTurnSource,
-  /const passageInMessage = currentNoteRequested && !noteContext && answersInChat && atSend\.nothingAttached &&\s*!singleIllustrationIntent && mayCarryOwnPassage\(text\)\s*if \(currentNoteRequested && !noteContext && !passageInMessage\) \{\s*throw new Error\('没有读取到目标笔记/,
+  /const passageInMessage = currentNoteRequested && !noteContext && answersInChat && atSend\.nothingAttached &&\s*!singleIllustrationIntent && \(mayCarryOwnPassage\(text\) \|\| passageGoesOn\)\s*if \(currentNoteRequested && !noteContext && !passageInMessage\) \{\s*throw new Error\('没有读取到目标笔记/,
   '只有本轮真正要求当前笔记时，才能触发 Markdown 标签页门禁',
 )
 assert.match(
