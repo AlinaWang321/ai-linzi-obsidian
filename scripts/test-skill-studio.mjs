@@ -1091,8 +1091,9 @@ assert.match(mainSource, /!wasAboutOpenNote &&[^]{0,400}scopedLocalSkillInputCon
 assert.match(mainSource, /if \(refusesNamedFile\(question, resolution\.path\)\) return undefined\s*const file = this\.app\.vault\.getAbstractFileByPath\(resolution\.path\)/)
 // 正式版不会带出去的正文，新规则也不能带：经营周报不放开；只是说不用打开的那篇时，不改成按文件名找另一份。
 assert.match(mainSource, /!\(flexibleSkill && this\.plugin\.skillNotesCached\(\) && pointsBeyondOpenNote/)
-assert.match(mainSource, /const looserSource = Boolean\(flexibleSkill\) && atSend\.attachmentPaths\.length === 0 && imageAttachments\.length === 0 &&\s*localSkillTurnPolicy\?\.output !== 'update-current-note'/)
-assert.match(mainSource, /const seesPassage = !localSkill \|\| looserSource/)
+assert.match(mainSource, /const looserSource = Boolean\(flexibleSkill\) && atSend\.nothingAttached && localSkillTurnPolicy\?\.output !== 'update-current-note'/)
+assert.match(mainSource, /const seesPassage = atSend\.nothingAttached && \(!localSkill \|\| looserSource\)/)
+assert.match(mainSource, /nothingAttached: this\.authorizedContentPaths\.length === 0 && this\.uploadedSpreadsheetAttachments\.length === 0 &&\s*!this\.longDocumentPath && imageAttachments\.length === 0/)
 assert.match(mainSource, /!noteContext &&\s*!wasAboutOpenNote &&\s*!allUserContentSourceDenied/)
 assert.match(mainSource, /localSkillHasPrimaryInput \|\| skillUpdaterTurn\s*\? undefined\s*:\s*await this\.authorizedContentContext/)
 assert.match(

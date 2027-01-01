@@ -6092,6 +6092,8 @@ class ChatView extends ItemView {
       previousPath: this.previousNotePath(),
       lastSourced: this.lastSourcedTurn(),
       starterPath: this.starterNotePath,
+      nothingAttached: this.authorizedContentPaths.length === 0 && this.uploadedSpreadsheetAttachments.length === 0 &&
+        !this.longDocumentPath && imageAttachments.length === 0,
     }
     this.starterNotePath = ''
     const ledger = new ReadLedger()
@@ -6452,11 +6454,10 @@ class ChatView extends ItemView {
         ? localSkill
         : undefined
       // 带着附件时也不套用：正式版没打开笔记会停下的话，现在不能把附件发出去。
-      const looserSource = Boolean(flexibleSkill) && atSend.attachmentPaths.length === 0 && imageAttachments.length === 0 &&
-        localSkillTurnPolicy?.output !== 'update-current-note'
+      const looserSource = Boolean(flexibleSkill) && atSend.nothingAttached && localSkillTurnPolicy?.output !== 'update-current-note'
       const currentNoteSourceDenied = plainlyDenied || (looserSource && refusesCurrentNote(withoutNoteParts(text)))
       // 要改的文字可能就贴在这句话里。
-      const seesPassage = !localSkill || looserSource
+      const seesPassage = atSend.nothingAttached && (!localSkill || looserSource)
       // “处理当前笔记”按钮锁定的那一篇；用户在同一句里又说不用它时，以说的为准。
       const starterPath = currentNoteSourceDenied ? '' : atSend.starterPath
       const currentNoteReference = starterPath

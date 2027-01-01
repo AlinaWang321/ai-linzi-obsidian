@@ -162,6 +162,16 @@ for (const request of ['写涨价，打开的那个文档不需要', '写涨价�
   delete vault['日记/涨价日记.md']
 }
 assert.notEqual(openNoteStance('把当前笔记写成公众号，不要用这篇文章的原标题'), 'refuse'); assert.equal(openNoteStance('不要用这篇文章的内容，写涨价'), 'refuse')
+// 话里提到名字的那篇，不管怎么说的，片段都不先发；没提到名字的照样给片段
+{
+  for (const said of ['你没权限看', '你就当没见过', '我只想自己知道', '参考一下']) {
+    const { asked } = await run(`写涨价，《陪跑为什么涨价》${said}`, [{ queries: ['涨价'] }, {}])
+    assert.ok(asked[1].candidates.every((one) => one.excerpt === ''), said)
+  }
+  assert.ok((await run('写陪跑的价格', [{ queries: ['涨价'] }, {}])).asked[1].candidates[0].excerpt)
+  const long = await run('参考涨价复盘写', [{}], { current: { ...current, text: '字'.repeat(200_001) } })
+  assert.ok(!long.asked[0].current.text); assert.equal(long.result.sawCurrent, false)
+}
 for (const text of ['写一篇为什么我不做训练营了', '结合我以前写过的内容，写一篇为什么别海投', '写得不要太官方，参考我的复盘', '别人都说要涨价，结合我的复盘写', '我不看好海投，参考我的口播写']) assert.ok(!holdsSomethingBack(text), text)
 // 点过 × 的：不发片段；半路才点的，已经读到的也拿掉
 {
