@@ -635,13 +635,40 @@ function localSkillAliases(skill: LocalSkillDescriptor): Array<{ alias: string; 
     .filter((item) => item.normalized.length >= 2)
 }
 
+/** 一小句开头的连接词；“不需要再用……”“我昨天先用……”不在小句开头，不算。 */
+const CHAINED_CALL = /^(?:先|再|然后|接着|最后|直接)(?:使用|用|调用|运行|执行|启用|按照|按)(?:一下|我的|这个|那个)?/u
+
+/**
+ * “先看看那篇笔记，再用润色技能改”：小句开头的连接词后面紧跟着已有 Skill 的名字，也是点名。
+ * 引号里引用的整句话不算；两三个字的短名后面还得有“技能”，免得“再用选题写一篇”误中。
+ */
+function chainedCalls(message: string): string[] {
+  const said = message.normalize('NFKC')
+    .replace(/["“「『]([^"”」』]{0,200})["”」』]/gu, (quoted, inside: string) => /[,。;:!?\n]/u.test(inside) ? ' ' : quoted)
+  if (/(?:不要|不用|不必|无需|禁止|不准|别)[^,。;:!?\n]{0,8}(?:skill|技能|工作流)/iu.test(said)) return []
+  return said
+    .split(/[,。.;:!?\n]+/u)
+    .map(normalizeText)
+    .filter((clause) => CHAINED_CALL.test(clause))
+    .map((clause) => clause.replace(CHAINED_CALL, ''))
+}
+
+function isNamedByChain(calls: string[], skill: LocalSkillDescriptor): boolean {
+  return localSkillAliases(skill).some((item) => calls.some((call) =>
+    call.startsWith(item.normalized) &&
+    (item.normalized.length >= 4 || /^(?:skill|技能|工作流)/u.test(call.slice(item.normalized.length)))))
+}
+
 export function matchLocalSkillInvocation(
   message: string,
   skills: LocalSkillDescriptor[],
   options: { allowAutomatic?: boolean } = {},
 ): LocalSkillMatch {
   const context = invocationContext(message)
-  if (!context.explicit && !context.slash) {
+  const calls = context.explicit || context.slash ? [] : chainedCalls(message)
+  const named = skills.filter((skill) => isNamedByChain(calls, skill))
+  if (named.length > 0) skills = named
+  else if (!context.explicit && !context.slash) {
     if (!options.allowAutomatic) return { kind: 'none' }
     const normalized = context.normalized
     const automatic = skills

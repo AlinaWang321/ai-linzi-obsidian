@@ -5,8 +5,21 @@
  * 打开的内容，或正在继续上一轮已经读取过的当前笔记任务，才读取单篇正文。
  */
 
-const EXPLICIT_CURRENT_NOTE =
-  /(?:(?:当前|这篇|这份|这个|正在打开的|刚打开的|我打开的|屏幕上的).{0,8}(?:笔记|文档|文件|文章|逐字稿|稿子|内容|记录|会议|周报|日报|复盘)|这段(?:文字|内容)?)/u
+const THIS_NOTE =
+  /(?:当前|这篇|这份|这个|正在打开的|刚打开的|我打开的|屏幕上的).{0,8}(?:笔记|文档|文件|文章|逐字稿|稿子|内容|记录|会议|周报|日报|复盘)/u
+
+/**
+ * “润色这段，参考我写过的口播：「……」”：要改的文字就在这句话里，不是打开的那篇。
+ * 只认引号紧跟着“这段”，或中间只隔一句“参考/结合……”的；
+ * “这段开头换成「……」”“改这段，保留原句：「……」”改的还是打开的那篇，不算。
+ */
+const PASTED_PASSAGE =
+  /这段(?:话|文字|内容)?(?:(?!换成|改成|改为|写成|替换|加上|插入|补上|删掉|保留|留下|开头|结尾)[^,。;:"“「『]){0,12}(?:,(?:参考|结合|根据|基于|按|照)[^,。;:"“「『]{0,30}[:,]|[:,]?)["“「『][^"”」』]{8}/u
+
+/** “这段”说的是用户自己贴在这句话里的文字。文字要先去掉空白、转成半角标点。 */
+function meansPastedPassage(normalized: string): boolean {
+  return !THIS_NOTE.test(normalized) && PASTED_PASSAGE.test(normalized)
+}
 
 const CURRENT_NOTE_ACTION =
   /(?:读|读取|看看|查看|分析|总结|整理|提炼|检查|评价|诊断|建议|判断|回答|规划|设计|生成|变成|转成|转换(?:成|为)|做|写|修改|改写|润色|续写|翻译|压缩|扩写|优化|排版|配图|处理|覆盖|替换全文|整篇替换|写回|更新到|更新进|删除|删掉|移入回收站|移入废纸篓)/u
@@ -129,8 +142,16 @@ export function isExplicitCurrentNoteIntent(text: string): boolean {
     isAllUserContentSourceExplicitlyDenied(normalized) ||
     isCurrentNoteSourceExplicitlyDenied(normalized)
   ) return false
-  if (!EXPLICIT_CURRENT_NOTE.test(normalized)) return false
-  return CURRENT_NOTE_ACTION.test(normalized)
+  if (!THIS_NOTE.test(normalized) && !normalized.includes('这段')) return false
+  return !meansPastedPassage(normalized) && CURRENT_NOTE_ACTION.test(normalized)
+}
+
+/**
+ * 只说了“这段”，冒号、引号或换行后面还跟着一些字：可能是自己贴的。打开着笔记时照旧带上那篇；
+ * 一篇都没打开时不该报“请先点开笔记”，交给 AI 看这句话本身。
+ */
+export function mayCarryOwnPassage(text: string): boolean {
+  return !THIS_NOTE.test(text.normalize('NFKC').replace(/\s+/g, '')) && /这段[^]{0,60}?[:：“「『"\n][^]{20}/u.test(text)
 }
 
 /** 明确拒绝读取当前打开/上文锁定的那篇材料。 */
@@ -154,6 +175,7 @@ export function shouldUseCurrentNote(text: string, continuingCurrentNoteTask = f
     isCurrentNoteSourceExplicitlyDenied(normalized)
   ) return false
   if (isExplicitCurrentNoteIntent(normalized)) return true
+  if (meansPastedPassage(normalized)) return false
   return continuingCurrentNoteTask && CONTINUING_CURRENT_NOTE.test(normalized)
 }
 
@@ -176,6 +198,7 @@ export function resolveCurrentNoteReference(
     if (ACTIVE_CURRENT_NOTE_REFERENCE.test(normalized)) return 'active'
     return hasLockedContext ? 'locked' : 'active'
   }
+  if (meansPastedPassage(normalized)) return 'none'
   if (hasLockedContext && (
     CONTINUING_CURRENT_NOTE.test(normalized) ||
     CURRENT_NOTE_RECOVERY.test(normalized)

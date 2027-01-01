@@ -56,6 +56,29 @@ for (const text of [
   assert.equal(core.resolveCurrentNoteReference(text, true), 'none', text)
 }
 
+// “这段”：文字就贴在这句话里的，不用去读打开的那篇，更不能因为没打开笔记就报错（2027-01-01 正式站测出来的）。
+for (const text of [
+  '用润色技能改这段，参考我以前写过的口播：「很多人呢找工作就是一天投几十份这样子其实没有什么用处」',
+  '润色这段话「我们这边后续的话会尽快的去给您进行一个安排」',
+  '把这段文字改通顺：\n“这个岗位呢要求是挺高的但是我觉得我还是可以的”',
+]) {
+  assert.equal(core.shouldUseCurrentNote(text, true), false, text)
+  assert.equal(core.resolveCurrentNoteReference(text, false), 'none', text)
+  assert.equal(core.resolveCurrentNoteReference(text, true), 'none', text)
+}
+for (const text of ['润色这段', '把这段改写得短一点', '修改这段，开头换成「今天下雨，一个老客户来看我」', '改写这段：语气口语一点', '把「为什么不做训练营这一节」这段压缩一下', '润色这篇文章，结尾这段改成：「今天就去做一件小事，别等」', '用润色技能改写这段，参考「每天只做一件最重要的事」的句式', '用润色技能改写这段，保留原句：「这不是我第一次失败」', '用润色技能改写这段，要求：语气自然一些，尽量用短句，保留原有的人名和数字，结尾给读者一个具体建议。']) {
+  assert.equal(core.resolveCurrentNoteReference(text, false), 'active', text)
+  assert.equal(core.resolveCurrentNoteReference(text, true), 'locked', text)
+}
+
+// 没打开任何笔记时：后面跟着一大段字的“这段”不报错；光说“润色这段”还是提醒他先点开笔记。
+assert.equal(core.mayCarryOwnPassage('把这段翻译成英文：我们每周只带三个人，每个人都从他手上正在做的那件事开始，做完一件再谈下一件。'), true)
+assert.equal(core.mayCarryOwnPassage('用润色技能改写这段\n这个岗位呢要求是挺高的但是我觉得我还是可以的吧'), true)
+for (const text of ['润色这段', '改写这段，短一点', '用润色技能改写这段，保留第一句和最后一句，把中间重复的观点合并，语气自然一点，别增加新的例子。', '润色这篇文章，这段我不太满意，你看着改，尽量保留我原来的语气和那几个例子，别写太长了']) assert.equal(core.mayCarryOwnPassage(text), false, text)
+const startedAt = Date.now()
+for (const unit of ['这段', '这段「', '「第一个例子\n']) for (const run of [core.resolveCurrentNoteReference, core.mayCarryOwnPassage]) run('润色' + unit.repeat(8_000), true)
+assert.ok(Date.now() - startedAt < 200, '很长的输入不能卡住界面')
+
 assert.equal(core.isCurrentNoteSourceExplicitlyDenied('不要读取当前笔记'), true)
 assert.equal(core.isAllUserContentSourceExplicitlyDenied('不要读取任何业务文件'), true)
 assert.equal(

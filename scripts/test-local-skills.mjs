@@ -162,6 +162,24 @@ assert.equal(
   core.matchLocalSkillInvocation('/不存在的技能', [consultation, weekly]).kind,
   'missing',
 )
+// “先看看那篇，再用某技能”也是点名（2027-01-01 正式站测出来的：没认出来，按普通对话答了）。
+for (const chained of [
+  '先看看上周那篇笔记，再用咨询简报技能整理',
+  '先搜一下我的报价。然后调用每周经营复盘',
+  '看完那篇，接着用一下「咨询简报」技能',
+]) {
+  for (const allowAutomatic of [true, false]) {
+    const match = core.matchLocalSkillInvocation(chained, [consultation, weekly], { allowAutomatic })
+    assert.equal(match.kind, 'matched', chained)
+    assert.equal(match.automatic, false, chained)
+  }
+}
+for (const refused of ['这次不要再用咨询简报技能', '我们别再用每周经营复盘了', '这次不需要再用咨询简报技能了', '以后禁止再用咨询简报技能', '不要调用任何技能。再用咨询简报技能之前，先问我是否同意。', '请解释“先看笔记，再用咨询简报技能整理”是什么意思', '我昨天先用每周经营复盘表做了统计，今天该看什么？', '先说说咨询简报怎么设计', '我昨天想了想再用别的办法']) {
+  assert.equal(core.matchLocalSkillInvocation(refused, [consultation, weekly], { allowAutomatic: true }).kind, 'none', refused)
+}
+const longAt = Date.now()
+core.matchLocalSkillInvocation('「第一个例子\n'.repeat(3_000), [consultation, weekly], { allowAutomatic: true })
+assert.ok(Date.now() - longAt < 300, '很长的输入不能卡住界面')
 for (const explanatory of [
   '这个 Skill 为什么这样设计？',
   'weekly-business-dashboard 是做什么的？',

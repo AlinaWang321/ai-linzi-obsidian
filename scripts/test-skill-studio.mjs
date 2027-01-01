@@ -1220,7 +1220,7 @@ assert.match(
 )
 assert.match(
   runSendTurnSource,
-  /if \(currentNoteRequested && !noteContext\) \{\s*throw new Error\('没有读取到目标笔记/,
+  /if \(currentNoteRequested && !noteContext\) \{[^}]{0,300}localSkillTurnPolicy\?\.output !== 'update-current-note' && mayCarryOwnPassage\(text\)\s*if \(!passageInMessage\) throw new Error\('没有读取到目标笔记/,
   '只有本轮真正要求当前笔记时，才能触发 Markdown 标签页门禁',
 )
 assert.match(
