@@ -108,11 +108,6 @@ export function openNoteStance(request: string): 'use' | 'refuse' | undefined {
   return undefined
 }
 
-/** 说了要存、要改文件：和云端 lib/plugin-text-skill.ts 的 textSkillSaves 同一个意思。 */
-export function asksToSave(text: string): boolean {
-  return /存(?!在)|写[入进到]|放[进到]|加[进到]|补进|新建|创建|追加|更新|覆盖|导出/u.test(text)
-}
-
 function decision(value: unknown): SkillNoteDecision {
   const raw = (value && typeof value === 'object' ? value : {}) as Record<string, unknown>
   const strings = (list: unknown) => Array.isArray(list) ? list.filter((one): one is string => typeof one === 'string' && Boolean(one.trim())) : []

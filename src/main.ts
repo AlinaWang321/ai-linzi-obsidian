@@ -22,7 +22,7 @@ import {
   type SceneForApi,
   type VaultReadAccess,
 } from './scene-files'
-import { asksToSave, type SkillNotesDeps } from './skill-notes'
+import { type SkillNotesDeps } from './skill-notes'
 import { readReceiptParts, READ_RECEIPT_MAX_MORE, ReadLedger, type ReadReceipt } from './read-receipt'
 import { VAULT_WORK_NAMES, runVaultWorkTool, recordWorkRead } from './vault-work-tools'
 /**
@@ -748,8 +748,6 @@ interface WireMessage {
   localSkillStatus?: boolean
   /** 「公众号写作」「选题雷达」按钮的进度条：只给人看，凡是往前数几条、取上一条回复的地方都当它不存在。 */
   buttonProgress?: boolean
-  /** 回答完 Skill 的追问，这一轮 AI 自己找来读的只是参考：下一轮“继续改这篇”不能改到它上面。用户在回答里指定的那篇照样锁定。 */
-  readForReference?: boolean
   /** 可恢复的本机技能执行状态；重载后用于把孤儿“生成中”收口为明确失败。 */
   localSkillRun?: LocalSkillRunState
   /** 只保留用户本轮上传的图片名称；图片数据不写本机或云端历史。 */
@@ -2872,8 +2870,7 @@ export default class AiLinziPlugin extends Plugin {
    * 点下按钮那一刻的对话里点过 × 的。中途切到别的对话也按发起它的那个算；启动后又点了 × 的立刻算数。
    * 从右键菜单、命令面板、内容看板启动时，也按当前对话的 × 算。
    */
-  deniedInConversation(isDenied?: (path: string) => boolean): (path: string) => boolean {
-    const origin = this.activeChatView()?.conversationSessionId()
+  deniedInConversation(isDenied?: (path: string) => boolean, origin = this.activeChatView()?.conversationSessionId()): (path: string) => boolean {
     return (path) => {
       if (isDenied?.(path) === true) return true
       if (!origin) return false
@@ -3682,7 +3679,7 @@ class ChatView extends ItemView {
           .setTitle(c.name)
           .setIcon('sparkles')
           .onClick(() => {
-            if (!this.skillBlockedByExclusion(c.id)) void c.fn(this.plugin, this.vaultAccess.isDenied)
+            if (!this.skillBlockedByExclusion(c.id)) void c.fn(this.plugin, this.deniedHere())
           }),
       )
     }
@@ -4360,6 +4357,11 @@ class ChatView extends ItemView {
     })))
   }
 
+  /** 从这个对话里点的按钮，就一直按这个对话的 × 算；同时开着两个对话窗口时，眼前那个不一定是它。 */
+  private deniedHere(): (path: string) => boolean {
+    return this.plugin.deniedInConversation(this.vaultAccess.isDenied, this.conversationSessionId())
+  }
+
   private restoreExclusions(paths: string[], cutAfterId: string | undefined): void {
     this.excludedPaths = new Map(
       paths
@@ -4692,7 +4694,7 @@ class ChatView extends ItemView {
 
   private recentCurrentNotePath(): string | undefined {
     for (const message of this.talk().slice(-6).reverse()) {
-      const sources = (message.vaultSources ?? []).filter((source) => !message.readForReference || source.kind === 'current-note')
+      const sources = message.vaultSources ?? []
       const path = selectLockedConversationSource(sources)
       if (!path) continue
       // 最近读的是附件：还选着时本来就在清单里，清除以后不该再回来；也不能退回更早聊的那一位。
@@ -6562,14 +6564,6 @@ class ChatView extends ItemView {
           ? '没有打开的笔记。要改的文字就在这句话里的话，把「这段」换成「下面的文字」再发一次；要改的是笔记，先点开它再发。'
           : '没有读取到目标笔记。请先点开要处理的笔记，再重新发送这条要求。')
       }
-      // 用着普通 Skill、回答完它的问题：成品只写在回答里的，直接要成品，不逼它交保存方案。
-      // 云端这时不给保存工具，再催就是等一分多钟、最后报“没能给出整理方案”（2027-01-01 真窗口测出来的）。
-      const answersInChat = Boolean(pendingVaultQuestion && localSkill) && this.plugin.skillNotesCached() &&
-        localSkill?.name !== CONSULTATION_WORKFLOW_SKILL_NAME && localSkill?.name !== WEEKLY_BUSINESS_DASHBOARD_SKILL_NAME &&
-        localSkillTurnPolicy?.forceOrganize !== true &&
-        (localSkillTurnPolicy?.output ?? localSkill?.output ?? 'chat') === 'chat' &&
-        // “帮我整理一份介绍”会被当成整理文件的任务，照旧。
-        ![text, pendingVaultQuestion?.question.goal ?? '', this.pendingVaultTask?.goal ?? ''].some((said) => asksToSave(said) || detectVaultAgentIntent(said) === 'organize')
       if (localSkillTurnPolicy?.output === 'update-current-note' && !noteContext) {
         throw new Error(
           `Skill《${localSkill?.name ?? '当前 Skill'}》需要修改当前笔记。请先打开目标笔记后重试。`,
@@ -6841,7 +6835,6 @@ class ChatView extends ItemView {
             authorizedContent,
             localSkill: localSkillRequest,
             localSkillContext,
-            answersInChat,
             scopedSkillInputPath,
             // Vault 工具能力属于 AI霖子插件，与 Luna / Terra / GPT 等具体模型无关。
             // 用户点名文件或文件夹只用于缩小首轮搜索；调用 Skill 时始终可按需
@@ -6858,7 +6851,7 @@ class ChatView extends ItemView {
             // 必须保持 organize 语义；否则原生通道若临时回退，兼容通道会把它
             // 当普通问答，只输出“请确认吗”的文字而没有可点击确认卡。
             intent: (
-              (pendingVaultQuestion && !answersInChat) ||
+              pendingVaultQuestion ||
               localSkillTurnPolicy?.forceOrganize
                 ? 'organize'
                 : 'auto'
@@ -7038,7 +7031,6 @@ class ChatView extends ItemView {
         role: 'assistant',
         parts: [{ type: 'text', text: visibleAnswer }],
         vaultSources: answerSources,
-        ...(answersInChat ? { readForReference: true } : {}),
         openNotePath: aiReadsFiles && answerSources?.length ? atSend.currentPath ?? '' : undefined,
         readReceipt: aiReadsFiles
           ? { ...(answer.startsWith('⚠️') ? { hidden: true as const } : {}), ...ledger.toReceipt() }
@@ -8103,8 +8095,6 @@ class ChatView extends ItemView {
     contextMode?: PluginContextMode
     /** 上一轮原生 ask_user 的本机续接信息；回答作为同一个 Responses 调用继续。 */
     resumeQuestion?: PendingVaultQuestion
-    /** 文字类 Skill 只在聊天里交稿：回答完它的问题直接要成品，不逼它提交保存方案。 */
-    answersInChat?: boolean
     /** 只带标题的手边文件清单；有它就由 AI 自己申请读正文。 */
     scene?: SceneTurn
     /** 记录这一轮真正交给 AI 的内容，回答下面的回执由它生成。 */
@@ -9506,7 +9496,7 @@ class ChatView extends ItemView {
               (
                 // ask_user 只用于正在执行的文件任务。用户刚回答关键问题后，
                 // 不能再次口头问“要不要创建”；必须继续到可确认方案。
-                (Boolean(input.resumeQuestion) && !input.answersInChat) ||
+                Boolean(input.resumeQuestion) ||
                 (
                   this.pendingVaultTask !== null &&
                   this.pendingVaultTask.stage !== 'previewed' &&
@@ -12317,7 +12307,7 @@ class ChatView extends ItemView {
     }
     if (suggestion.actionId === 'wechat-writer') {
       // 刚在对话里说过要写什么，弹窗里先填好，不用再说一遍。
-      await runWechatWriter(this.plugin, this.vaultAccess.isDenied, previousUserText.trim())
+      await runWechatWriter(this.plugin, this.deniedHere(), previousUserText.trim())
       return
     }
     const action = SKILL_ACTIONS.find((item) => item.id === suggestion.actionId)
@@ -12325,7 +12315,7 @@ class ChatView extends ItemView {
       new Notice(`插件暂不支持「${suggestion.label}」`)
       return
     }
-    await action.fn(this.plugin, this.vaultAccess.isDenied)
+    await action.fn(this.plugin, this.deniedHere())
   }
 
   private async applyPatchToCurrentNote(

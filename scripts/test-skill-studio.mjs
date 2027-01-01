@@ -1110,19 +1110,14 @@ assert.match(await (await import('node:fs/promises')).readFile('src/actions.ts',
 assert.match(mainSource, /view\.postSkillStatus\(text, undefined, false, undefined, receipt, true\)/)
 // 对话里带哪一份、锁定哪一份和 0.7.133 一样：2027-01-01 试过四种放宽，Codex 每轮都能找到让“继续改这篇”改错笔记的说法，全部撤回。
 // 要放宽，先把“锁定的是哪一篇”和“这一轮带不带正文”分成两件事存。
-assert.doesNotMatch(mainSource, /refusesNamedFile|pointsBeyondOpenNote|passageInMessage/)
+assert.doesNotMatch(mainSource, /refusesNamedFile|pointsBeyondOpenNote|passageInMessage|answersInChat|readForReference/)
 // × 名单按对话记住：新对话还没说过话就不会存下来，做到一半切走，不能把点过 × 的那篇发出去。点、恢复都要记，漏一处就是旧名单。
 assert.equal((mainSource.match(/this\.excludedPaths\.(?:set|delete)\(/g) ?? []).length, 3)
 assert.match(mainSource, /this\.excludedPaths\.set\(key, [^\n]+\n\s*this\.rememberDenied\(\)/)
 assert.match(mainSource, /this\.excludedPaths\.delete\(normalizeScenePath\(path\)\)\s*this\.rememberDenied\(\)/)
 assert.match(mainSource, /if \(restored\) \{\s*this\.rememberDenied\(\)/)
 assert.match(mainSource, /this\.deniedBySession\.get\(origin\)\?\.some\(\(one\) => one\.file === file \|\| one\.path === key\)/)
-// 回答完自建技能的追问：直接交稿，不催保存方案（云端这时不给保存工具，催了就是等一分多钟再报错）。
-assert.match(mainSource, /const answersInChat = Boolean\(pendingVaultQuestion && localSkill\) && this\.plugin\.skillNotesCached\(\)[^]{0,800}?\.some\(\(said\) => asksToSave\(said\) \|\| detectVaultAgentIntent\(said\) === 'organize'\)/, '只有回答追问、又没人要存时，才不逼它交保存方案')
-assert.match(mainSource, /\(Boolean\(input\.resumeQuestion\) && !input\.answersInChat\) \|\|/)
-// 这一轮读到的只是参考：下一轮“继续改这篇原稿”不能改到参考的那篇上（Codex 2027-01-01 找出来的）。
-assert.match(mainSource, /\.\.\.\(answersInChat \? \{ readForReference: true \} : \{\}\)/)
-assert.match(mainSource, /private recentCurrentNotePath\(\)[^]{0,160}?\.filter\(\(source\) => !message\.readForReference \|\| source\.kind === 'current-note'\)/, 'AI 找来读的不锁，用户在回答里指定的那篇照锁')
+assert.doesNotMatch(mainSource, /c\.fn\(this\.plugin, this\.vaultAccess|action\.fn\(this\.plugin, this\.vaultAccess|runWechatWriter\(this\.plugin, this\.vaultAccess/, '从对话里点的按钮要带上是哪个对话')
 assert.match(mainSource, /localSkillHasPrimaryInput \|\| skillUpdaterTurn\s*\? undefined\s*:\s*await this\.authorizedContentContext/)
 assert.match(
   mainSource,
@@ -1279,7 +1274,7 @@ assert.match(
 )
 assert.match(
   mainSource,
-  /\(pendingVaultQuestion && !answersInChat\) \|\|[\s\S]{0,100}localSkillTurnPolicy\?\.forceOrganize[\s\S]{0,80}\? 'organize'/,
+  /pendingVaultQuestion \|\|[\s\S]{0,100}localSkillTurnPolicy\?\.forceOrganize[\s\S]{0,80}\? 'organize'/,
   '只有本轮允许落盘的 create-note/create-artifact Skill 才能强制进入确认流程',
 )
 assert.match(studioSource, /addOption\('create-artifact'/)
