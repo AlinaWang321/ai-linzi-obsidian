@@ -654,14 +654,21 @@ function localSkillAliases(skill: LocalSkillDescriptor): Array<{ alias: string; 
 /** 一小句开头的连接词；“不需要再用……”“我昨天先用……”不在小句开头，不算。 */
 const CHAINED_CALL = /^(?:先|再|然后|接着|最后|直接)(?:使用|用|调用|运行|执行|启用|按照|按)(?:一下|我的|这个|那个)?/u
 
+/** 话里有不要读、不要看某样东西的意思。宁可多认：认多了只是和不认“先……再用……”时一样。 */
+const NO = '(?:不(?!错|过|少|久|同)|别(?!的|人|处|家)|勿|无需|禁止|避免|除了|除外|排除|忽略|跳过|保密|私密|隐私|放着)'
+const CLAUSE = '[^,。;!?\\n]{0,60}'
+const MATERIAL = '(?:读|看|翻|找|查|打开|参考|引用|结合|使用|带上|发|碰|动|笔记|资料|文件|文档|文章|材料|素材|档案|记录|日记|稿|当前|开着|[这那][一几]?[篇份个]|《|》|\\.[a-z]{2,4})'
+const REFUSES_READING = new RegExp(`${NO}${CLAUSE}${MATERIAL}|${MATERIAL}${CLAUSE}${NO}`, 'iu')
+
 /**
  * “先看看那篇笔记，再用润色技能改”：小句开头的连接词后面紧跟着已有 Skill 的名字，也是点名。
  * 引号里引用的整句话不算；两三个字的短名后面还得有“技能”，免得“再用选题写一篇”误中。
+ * 话里说了不要读什么时不认：认出来就会去找文件、带上打开的那篇，说不要读的说法又认不全。
  */
 function chainedCalls(message: string): string[] {
   const said = message.normalize('NFKC')
     .replace(/["“「『]([^"”」』]{0,200})["”」』]/gu, (quoted, inside: string) => /[,。;:!?\n]/u.test(inside) ? ' ' : quoted)
-  if (/(?:不要|不用|不必|无需|禁止|不准|别)[^,。;:!?\n]{0,8}(?:skill|技能|工作流)/iu.test(said)) return []
+  if (/(?:不要|不用|不必|无需|禁止|不准|别)[^,。;:!?\n]{0,8}(?:skill|技能|工作流)/iu.test(said) || REFUSES_READING.test(said)) return []
   return said
     .split(/[,。.;:!?\n]+/u)
     .map(normalizeText)
