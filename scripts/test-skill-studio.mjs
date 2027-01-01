@@ -1116,13 +1116,13 @@ assert.equal((mainSource.match(/this\.excludedPaths\.(?:set|delete)\(/g) ?? []).
 assert.match(mainSource, /this\.excludedPaths\.set\(key, [^\n]+\n\s*this\.rememberDenied\(\)/)
 assert.match(mainSource, /this\.excludedPaths\.delete\(normalizeScenePath\(path\)\)\s*this\.rememberDenied\(\)/)
 assert.match(mainSource, /if \(restored\) \{\s*this\.rememberDenied\(\)/)
-assert.match(mainSource, /this\.deniedBySession\.get\(origin\)\?\.some\(\(one\) => one\.file === file \|\| one\.path === normalizeScenePath\(path\)\)/)
+assert.match(mainSource, /this\.deniedBySession\.get\(origin\)\?\.some\(\(one\) => one\.file === file \|\| one\.path === key\)/)
 // 回答完自建技能的追问：直接交稿，不催保存方案（云端这时不给保存工具，催了就是等一分多钟再报错）。
 assert.match(mainSource, /const answersInChat = Boolean\(pendingVaultQuestion && localSkill\) && this\.plugin\.skillNotesCached\(\)[^]{0,800}?\.some\(\(said\) => asksToSave\(said\) \|\| detectVaultAgentIntent\(said\) === 'organize'\)/, '只有回答追问、又没人要存时，才不逼它交保存方案')
 assert.match(mainSource, /\(Boolean\(input\.resumeQuestion\) && !input\.answersInChat\) \|\|/)
 // 这一轮读到的只是参考：下一轮“继续改这篇原稿”不能改到参考的那篇上（Codex 2027-01-01 找出来的）。
 assert.match(mainSource, /\.\.\.\(answersInChat \? \{ readForReference: true \} : \{\}\)/)
-assert.match(mainSource, /private recentCurrentNotePath\(\)[^]{0,160}?if \(message\.readForReference\) continue/)
+assert.match(mainSource, /private recentCurrentNotePath\(\)[^]{0,160}?\.filter\(\(source\) => !message\.readForReference \|\| source\.kind === 'current-note'\)/, 'AI 找来读的不锁，用户在回答里指定的那篇照锁')
 assert.match(mainSource, /localSkillHasPrimaryInput \|\| skillUpdaterTurn\s*\? undefined\s*:\s*await this\.authorizedContentContext/)
 assert.match(
   mainSource,

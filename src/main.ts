@@ -748,7 +748,7 @@ interface WireMessage {
   localSkillStatus?: boolean
   /** 「公众号写作」「选题雷达」按钮的进度条：只给人看，凡是往前数几条、取上一条回复的地方都当它不存在。 */
   buttonProgress?: boolean
-  /** 回答完 Skill 的追问，这一轮读到的笔记只是参考：下一轮“继续改这篇”仍按之前锁定的那篇，不能改到参考的那篇上。 */
+  /** 回答完 Skill 的追问，这一轮 AI 自己找来读的只是参考：下一轮“继续改这篇”不能改到它上面。用户在回答里指定的那篇照样锁定。 */
   readForReference?: boolean
   /** 可恢复的本机技能执行状态；重载后用于把孤儿“生成中”收口为明确失败。 */
   localSkillRun?: LocalSkillRunState
@@ -2869,24 +2869,28 @@ export default class AiLinziPlugin extends Plugin {
   readonly deniedBySession = new Map<string, { path: string; file: TAbstractFile | null }[]>()
 
   /**
-   * 技能按钮不能碰的：插件和 Skill 的文件夹、对话里点过 × 的。
-   * 从右键菜单、命令面板、内容看板启动时，也按当前对话的 × 算；启动后又点了 × 的立刻算数。
+   * 点下按钮那一刻的对话里点过 × 的。中途切到别的对话也按发起它的那个算；启动后又点了 × 的立刻算数。
+   * 从右键菜单、命令面板、内容看板启动时，也按当前对话的 × 算。
    */
-  skillNotesBlocked(isDenied?: (path: string) => boolean): (path: string) => boolean {
+  deniedInConversation(isDenied?: (path: string) => boolean): (path: string) => boolean {
     const origin = this.activeChatView()?.conversationSessionId()
-    // 中途切到别的对话，也按发起它的那个对话算：不在眼前就看存下来的名单。
-    const deniedInOrigin = (path: string) => {
+    return (path) => {
+      if (isDenied?.(path) === true) return true
       if (!origin) return false
       const view = this.chatViewForSession(origin)
       if (view) return view.deniesNote(path)
-      const saved = this.savedConversations.find((convo) => normalizePluginSessionId(convo.id) === origin)
+      // 不在眼前就看存下来的名单；还没说过话的新对话不会存下来，只有内存里那份还记得。
+      const key = normalizeScenePath(path)
       const file = this.app.vault.getAbstractFileByPath(path)
-      // 还没说过话的新对话不会存下来，切走以后只有这里还记得它的 ×。
-      return saved?.excludedPaths?.some((one) => normalizeScenePath(one) === normalizeScenePath(path)) === true ||
-        this.deniedBySession.get(origin)?.some((one) => one.file === file || one.path === normalizeScenePath(path)) === true
+      const saved = this.savedConversations.find((convo) => normalizePluginSessionId(convo.id) === origin)
+      return saved?.excludedPaths?.some((one) => normalizeScenePath(one) === key) === true ||
+        this.deniedBySession.get(origin)?.some((one) => one.file === file || one.path === key) === true
     }
-    // 找到以后被移走、改了名的也不发：旧路径上的 × 和文件夹规矩已经对不上了。
-    return (path) => !this.app.vault.getAbstractFileByPath(path) || this.vaultAgent.isProtected(path) || isDenied?.(path) === true || deniedInOrigin(path)
+  }
+
+  /** 技能按钮不能碰的：点过 × 的、插件和 Skill 的文件夹。找到以后被移走、改了名的也不发：旧路径上的规矩已经对不上了。 */
+  skillNotesBlocked(denied: (path: string) => boolean): (path: string) => boolean {
+    return (path) => !this.app.vault.getAbstractFileByPath(path) || this.vaultAgent.isProtected(path) || denied(path)
   }
 
   /** 技能做到一半切到别的对话、或者重启过：进度还是更新在发起它的那个对话里。 */
@@ -4688,8 +4692,7 @@ class ChatView extends ItemView {
 
   private recentCurrentNotePath(): string | undefined {
     for (const message of this.talk().slice(-6).reverse()) {
-      if (message.readForReference) continue
-      const sources = message.vaultSources ?? []
+      const sources = (message.vaultSources ?? []).filter((source) => !message.readForReference || source.kind === 'current-note')
       const path = selectLockedConversationSource(sources)
       if (!path) continue
       // 最近读的是附件：还选着时本来就在清单里，清除以后不该再回来；也不能退回更早聊的那一位。

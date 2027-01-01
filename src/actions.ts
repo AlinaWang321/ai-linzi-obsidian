@@ -479,9 +479,10 @@ export async function runTopicRadar(plugin: AiLinziPlugin, isExcluded?: (path: s
   const current = plugin.rememberCurrentMarkdownFile()
   // 当前笔记点过 ×：弹窗照常能用，只是不提供“使用当前笔记”。
   // 点下去就记住是哪个对话的 ×，中途切走也按它算。
-  const mayNotRead = plugin.skillNotesBlocked(isExcluded)
+  const denied = plugin.deniedInConversation(isExcluded)
+  const mayNotRead = plugin.skillNotesBlocked(denied)
   const notesOn = await plugin.skillNotesEnabled()
-  const blocked = notesOn ? mayNotRead : isExcluded
+  const blocked = notesOn ? mayNotRead : isExcluded && denied
   const activeFile = current && blocked?.(current.path) ? null : current
   const input = await new TopicRadarModal(
     plugin.app,
@@ -654,10 +655,11 @@ export async function runWechatWriter(
 ) {
   // 点下去就定下打开的是哪篇、当时写着什么：等开关、开着弹窗时切到别的笔记，或者这篇同步成新内容，都不带。
   const opened = plugin.rememberCurrentMarkdownFile()
-  const blocked = plugin.skillNotesBlocked(isExcluded)
+  const denied = plugin.deniedInConversation(isExcluded)
+  const blocked = plugin.skillNotesBlocked(denied)
   const text = opened ? (await plugin.app.vault.cachedRead(opened)).trim() : ''
   if (await plugin.skillNotesEnabled()) return writeWechatWithNotes(plugin, opened && text ? { file: opened, text } : null, blocked, said)
-  if (opened && isExcluded?.(opened.path)) {
+  if (opened && isExcluded && denied(opened.path)) {
     new Notice(EXCLUDED_CURRENT_NOTE_MESSAGE, 7000)
     return
   }
