@@ -286,7 +286,6 @@ import {
   isVaultAgentToolAllowed,
   isProtectedVaultPath,
   isVaultTaskContinuation,
-  saysMoreThanContinue,
   isVaultTaskExpired,
   namespaceVaultToolCalls,
   markVaultBatchFailure,
@@ -6532,10 +6531,15 @@ class ChatView extends ItemView {
       if (starterPath && currentNoteRequested && !noteContext) {
         throw new Error(`《${sceneFileTitle(starterPath)}》已经移动、改名或是空白笔记，没有发送。请重新打开它再试。`)
       }
+      // 用着普通 Skill、成品只写在回答里。对话里的新做法只管这一种：要存文件的会留下待确认的任务，照旧和 0.7.133 一样。
+      const answersInChat = Boolean(flexibleSkill) && this.plugin.skillNotesCached() &&
+        localSkillTurnPolicy?.forceOrganize !== true &&
+        (localSkillTurnPolicy?.output ?? localSkill?.output ?? 'chat') === 'chat' &&
+        !asksToSave(`${pendingVaultQuestion?.question.goal ?? ''}\n${text}`)
       // 一篇都没打开、也没带附件，0.7.133 会在这里报“请先点开笔记”；要改的文字就贴在话里时，改成交给 Skill 看这句话本身。
       // 只管这一种：别的时候带哪一篇、锁定哪一篇都和 0.7.133 一样，少带一次，下一轮“继续改这篇”就会改到别的笔记上。
-      const passageInMessage = currentNoteRequested && !noteContext && Boolean(flexibleSkill) && atSend.nothingAttached &&
-        !singleIllustrationIntent && localSkillTurnPolicy?.output !== 'update-current-note' && mayCarryOwnPassage(text)
+      const passageInMessage = currentNoteRequested && !noteContext && answersInChat && atSend.nothingAttached &&
+        !singleIllustrationIntent && mayCarryOwnPassage(text)
       if (currentNoteRequested && !noteContext && !passageInMessage) {
         throw new Error('没有读取到目标笔记。请先点开要处理的笔记，再重新发送这条要求。')
       }
@@ -6667,8 +6671,9 @@ class ChatView extends ItemView {
           currentNoteReference !== 'none' &&
           !consultationWorkflowTaskTurn &&
           !shouldSearchVaultBeyondCurrentNote(text) &&
-          // 用着 Skill、又点名要别的笔记：交给能找笔记的流程，当前这篇照样带着。
-          !(flexibleSkill && this.plugin.skillNotesCached() && pointsBeyondOpenNote(text, noteContext?.filename)) &&
+          // 用着 Skill、又点名要别的笔记，成品只写在回答里：交给能找笔记的流程，当前这篇照样带着。
+          // 要存文件的照旧只用当前这篇：那会留下待确认的任务，下一轮“继续写，别看《日记》”会把日记自动再发一遍。
+          !(answersInChat && pointsBeyondOpenNote(text, noteContext?.filename)) &&
           (
             !localSkill ||
             (
@@ -6706,10 +6711,6 @@ class ChatView extends ItemView {
         context: undefined
         sources: VaultMessageSource[]
       } = { context: undefined, sources: [] }
-      const answersInChat = Boolean(flexibleSkill) && this.plugin.skillNotesCached() &&
-        localSkillTurnPolicy?.forceOrganize !== true &&
-        (localSkillTurnPolicy?.output ?? localSkill?.output ?? 'chat') === 'chat' &&
-        !asksToSave(`${pendingVaultQuestion?.question.goal ?? ''}\n${text}`)
       const localSkillRequest = localSkill
         ? {
             name: localSkill.name,
@@ -6833,7 +6834,6 @@ class ChatView extends ItemView {
             // 必须保持 organize 语义；否则原生通道若临时回退，兼容通道会把它
             // 当普通问答，只输出“请确认吗”的文字而没有可点击确认卡。
             answersInChat,
-            rereadOnDemand: Boolean(flexibleSkill) && this.plugin.skillNotesCached(),
             intent: (
               (pendingVaultQuestion && !answersInChat) ||
               localSkillTurnPolicy?.forceOrganize
@@ -8081,8 +8081,6 @@ class ChatView extends ItemView {
     resumeQuestion?: PendingVaultQuestion
     /** 文字类 Skill 只在聊天里交稿：回答完它的问题直接要成品，不逼它提交保存方案。 */
     answersInChat?: boolean
-    /** 用着普通 Skill 续写：除非他只说“继续”，上次读过的笔记不自动再发，由 AI 按他的话重新读。 */
-    rereadOnDemand?: boolean
     /** 只带标题的手边文件清单；有它就由 AI 自己申请读正文。 */
     scene?: SceneTurn
     /** 记录这一轮真正交给 AI 的内容，回答下面的回执由它生成。 */
@@ -8574,7 +8572,7 @@ class ChatView extends ItemView {
       if (cachedBatchResults.length > 0) appendToolResults(cachedBatchResults)
       const rehydratePaths = [
         ...new Set([
-          ...(!task.batch && !(input.rereadOnDemand && saysMoreThanContinue(input.question)) ? task.sourcePaths.map((item) => item.path) : []),
+          ...(!task.batch ? task.sourcePaths.map((item) => item.path) : []),
           ...(task.targetPath ? [task.targetPath] : []),
         ]),
       ].filter((path) => !this.isExcluded(path)).slice(0, 6)

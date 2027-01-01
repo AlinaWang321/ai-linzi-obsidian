@@ -930,15 +930,6 @@ export function isVaultTaskContinuation(text: string): boolean {
     /^(?:对|嗯|好|行|可以|继续|接着|就这样|没问题|开始|去做|执行|确认|全部|都|一起|剩下|其余|ok|okay|yes|go)/.test(normalized)
 }
 
-/**
- * 除了“继续”“可以，接着写吧”，还说了别的：上次读过的笔记不自动再发一遍，由 AI 按他的话重新去读。
- * “继续写，别看《日记》”这种话列不全，所以反过来只认光说继续的。
- */
-export function saysMoreThanContinue(text: string): boolean {
-  return !/^(?:对|嗯|好|行|可以|继续|接着|就这样|没问题|开始|去做|执行|确认|全部|都|一起|剩下|其余|整理|处理|完成|下去|ok|okay|yes|go|[写做改存吧啊呀哦嘛了的])+$/u
-    .test(text.normalize('NFKC').replace(/[\s\p{P}~]/gu, '').toLocaleLowerCase())
-}
-
 /** 云端工具轮标记：v0.7.35 起第 0 轮不挂云端写工具，模型判断需要时单独输出。 */
 export const CLOUD_TOOLS_TURN_MARKER = '<<<CLOUD_TOOLS_TURN>>>'
 
