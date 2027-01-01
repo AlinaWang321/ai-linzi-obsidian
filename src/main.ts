@@ -47,6 +47,7 @@ import {
   Plugin,
   PluginSettingTab,
   Setting,
+  type TAbstractFile,
   TFile,
   TFolder,
   type ViewStateResult,
@@ -2864,6 +2865,9 @@ export default class AiLinziPlugin extends Plugin {
     return this.skillNotesCached()
   }
 
+  /** 每条对话点过 × 的文件，只记在内存里；记着文件本身，改了名也认得。 */
+  readonly deniedBySession = new Map<string, { path: string; file: TAbstractFile | null }[]>()
+
   /**
    * 技能按钮不能碰的：插件和 Skill 的文件夹、对话里点过 × 的。
    * 从右键菜单、命令面板、内容看板启动时，也按当前对话的 × 算；启动后又点了 × 的立刻算数。
@@ -2876,7 +2880,10 @@ export default class AiLinziPlugin extends Plugin {
       const view = this.chatViewForSession(origin)
       if (view) return view.deniesNote(path)
       const saved = this.savedConversations.find((convo) => normalizePluginSessionId(convo.id) === origin)
-      return saved?.excludedPaths?.some((one) => normalizeScenePath(one) === normalizeScenePath(path)) === true
+      const file = this.app.vault.getAbstractFileByPath(path)
+      // 还没说过话的新对话不会存下来，切走以后只有这里还记得它的 ×。
+      return saved?.excludedPaths?.some((one) => normalizeScenePath(one) === normalizeScenePath(path)) === true ||
+        this.deniedBySession.get(origin)?.some((one) => one.file === file || one.path === normalizeScenePath(path)) === true
     }
     // 找到以后被移走、改了名的也不发：旧路径上的 × 和文件夹规矩已经对不上了。
     return (path) => !this.app.vault.getAbstractFileByPath(path) || this.vaultAgent.isProtected(path) || isDenied?.(path) === true || deniedInOrigin(path)
@@ -4342,6 +4349,13 @@ class ChatView extends ItemView {
     return this.excludedPaths.size > 0 && this.excludedPaths.has(normalizeScenePath(path))
   }
 
+  /** 点了 × 或者恢复以后都记一下：技能按钮做到一半切走对话，也要认得这份名单。 */
+  private rememberDenied(): void {
+    this.plugin.deniedBySession.set(this.conversationSessionId(), [...this.excludedPaths.keys()].map((path) => ({
+      path, file: this.app.vault.getAbstractFileByPath(path),
+    })))
+  }
+
   private restoreExclusions(paths: string[], cutAfterId: string | undefined): void {
     this.excludedPaths = new Map(
       paths
@@ -4434,7 +4448,10 @@ class ChatView extends ItemView {
         restored = true
       }
     }
-    if (restored) void this.persistNow()
+    if (restored) {
+      this.rememberDenied()
+      void this.persistNow()
+    }
   }
 
   /**
@@ -4449,6 +4466,7 @@ class ChatView extends ItemView {
       else if (!picked.has(path)) skipped += 1
       else {
         this.excludedPaths.delete(normalizeScenePath(path))
+        this.rememberDenied()
         kept.push(path)
       }
     }
@@ -4519,6 +4537,7 @@ class ChatView extends ItemView {
     // 这一轮已经带着它的标题、可能正在读它：停下整轮，比追着每一步去拦可靠。
     const stopping = this.sending && (used || this.activeTurnPaths.has(key))
     this.excludedPaths.set(key, { closedSince: !this.openVaultPaths().has(key) })
+    this.rememberDenied()
     this.authorizedContentPaths = this.authorizedContentPaths.filter((item) => normalizeScenePath(item) !== key)
     if (normalizeScenePath(this.starterNotePath) === key) this.starterNotePath = ''
     if (normalizeScenePath(this.longDocumentPath) === key) {
