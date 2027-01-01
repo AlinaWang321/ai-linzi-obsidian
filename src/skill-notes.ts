@@ -77,9 +77,14 @@ export function refusesOpenNote(request: string): boolean {
 }
 
 /** 说的就是要用打开的那一篇。“这篇文章写给新手”说的是要写的那篇，“别用这篇”是不要，都不算。 */
-export function pointsAtOpenNote(request: string): boolean {
-  return !refusesOpenNote(request) && clauses(request).some((part) => !NEGATED.test(part) && POINTS.test(part))
+export function pointsAtOpenNote(request: string, openTitle = ''): boolean {
+  // “只用这份《报价》”说的是《报价》，不是打开的这篇。
+  const said = request.replace(/(?:[这那本]一?[篇份])?\s*《([^《》]{1,80})》\s*(?:[这那本]一?[篇份])?/gu, (whole, title: string) => sameTitle(title, openTitle) ? whole : '《》')
+  return !refusesOpenNote(request) && clauses(said).some((part) => !NEGATED.test(part) && POINTS.test(part))
 }
+
+const titleKey = (text: string) => plain(text).replace(/\.md$/iu, '').toLocaleLowerCase()
+const sameTitle = (one: string, other: string) => titleKey(one) === titleKey(other)
 
 /** 这半句是在点名要某些笔记。“根据常识写”“结合我说的写”不算。 */
 const asksForNotes = (part: string) => !NEGATED.test(part) && (/《[^《》]{1,80}》/u.test(part) ||
@@ -103,18 +108,19 @@ const saysOnly = (text: string) => clauses(text).some((part) => /(?:只|仅|光)
 
 /** 点了另一篇的名字，或者说了只用什么：打开的这篇多半不在里面，先只给标题，AI 按他的话选中了才发正文。 */
 export function limitsToOthers(request: string, openTitle: string): boolean {
-  const name = (text: string) => plain(text).replace(/\.md$/iu, '').toLocaleLowerCase()
-  return saysOnly(request) || [...request.matchAll(/《([^《》]{1,80})》/gu)].some((hit) => name(hit[1]) !== name(openTitle))
+  return saysOnly(request) || [...request.matchAll(/《([^《》]{1,80})》/gu)].some((hit) => !sameTitle(hit[1], openTitle))
 }
 
 /** 用户补充的话接在原话后面；前后说得不一样，以最后说的为准。 */
 export const SUPPLEMENT = '\n\n补充：'
-export function openNoteStance(request: string): 'use' | 'refuse' | undefined {
-  for (const part of request.split(SUPPLEMENT).reverse()) {
+export function openNoteStance(request: string, openTitle = ''): 'use' | 'refuse' | undefined {
+  const parts = request.split(SUPPLEMENT)
+  for (const [index, part] of [...parts.entries()].reverse()) {
     if (refusesOpenNote(part)) return 'refuse'
-    if (pointsAtOpenNote(part)) return 'use'
+    // 补充时改口“只用……”，前一句的“根据当前笔记”就不算数了；说的是“打开的、当前的”才认定是打开的这篇，“这份报价”不一定。
+    if (index > 0 && saysOnly(part) && !/当前|打开|正在看/u.test(part)) return refusesAllNotes(part) ? 'refuse' : undefined
+    if (pointsAtOpenNote(part, openTitle)) return 'use'
     if (refusesAllNotes(part)) return 'refuse'
-    // 补充时改口“只用《报价》”，前一句的“根据当前笔记”就不算数了。
     if (saysOnly(part)) return undefined
   }
   return undefined
@@ -133,7 +139,7 @@ export async function chooseSkillNotes(
 ): Promise<SkillNotesResult> {
   const { request } = input
   // 说了不要用打开的这篇，就连开头也不发给 AI 判断；像是在拒绝又没认准的，也先只给标题。
-  const stance = openNoteStance(request)
+  const stance = openNoteStance(request, input.current?.title)
   const unwanted = (path: string) => refusesNamedFile(request, path)
   const current = input.current && stance !== 'refuse' && !unwanted(input.current.path) && !deps.blocked(input.current.path) ? input.current : undefined
   const result: SkillNotesResult = { useCurrent: false, notes: [], missing: '', searched: false, failed: false, sawCurrent: false }
