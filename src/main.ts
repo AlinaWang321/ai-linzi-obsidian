@@ -286,6 +286,7 @@ import {
   isVaultAgentToolAllowed,
   isProtectedVaultPath,
   isVaultTaskContinuation,
+  saysMoreThanContinue,
   isVaultTaskExpired,
   namespaceVaultToolCalls,
   markVaultBatchFailure,
@@ -355,7 +356,6 @@ import {
   isLocalSkillListIntent,
   localSkillForbidsVaultExpansion,
   localSkillQuestionNamesConcreteInputFile,
-  refusesNamedFile,
   localSkillQuestionNamesInputFile,
   resolveLocalSkillScopedInput,
   localSkillMenuTitle,
@@ -5416,7 +5416,6 @@ class ChatView extends ItemView {
       }
       return undefined
     }
-    if (refusesNamedFile(question, resolution.path)) return undefined
     const file = this.app.vault.getAbstractFileByPath(resolution.path)
     if (!(file instanceof TFile)) {
       throw new Error(`已锁定的文件刚刚被移动或删除：${resolution.path}`)
@@ -6533,9 +6532,9 @@ class ChatView extends ItemView {
       if (starterPath && currentNoteRequested && !noteContext) {
         throw new Error(`《${sceneFileTitle(starterPath)}》已经移动、改名或是空白笔记，没有发送。请重新打开它再试。`)
       }
-      // 一篇都没打开、也没带附件，要改的文字可能就贴在这句话里：交给 Skill 看，不拦下来，也不按文件名去找别的笔记。
-      // 打开着笔记时照旧带上那篇：不带就没记住是哪一篇，下一轮“继续改这篇”会跟到后来打开的笔记上。
-      const passageInMessage = Boolean(flexibleSkill) && atSend.nothingAttached && !noteContext && !currentNoteSourceDenied &&
+      // 一篇都没打开、也没带附件，0.7.133 会在这里报“请先点开笔记”；要改的文字就贴在话里时，改成交给 Skill 看这句话本身。
+      // 只管这一种：别的时候带哪一篇、锁定哪一篇都和 0.7.133 一样，少带一次，下一轮“继续改这篇”就会改到别的笔记上。
+      const passageInMessage = currentNoteRequested && !noteContext && Boolean(flexibleSkill) && atSend.nothingAttached &&
         !singleIllustrationIntent && localSkillTurnPolicy?.output !== 'update-current-note' && mayCarryOwnPassage(text)
       if (currentNoteRequested && !noteContext && !passageInMessage) {
         throw new Error('没有读取到目标笔记。请先点开要处理的笔记，再重新发送这条要求。')
@@ -6834,6 +6833,7 @@ class ChatView extends ItemView {
             // 必须保持 organize 语义；否则原生通道若临时回退，兼容通道会把它
             // 当普通问答，只输出“请确认吗”的文字而没有可点击确认卡。
             answersInChat,
+            rereadOnDemand: Boolean(flexibleSkill) && this.plugin.skillNotesCached(),
             intent: (
               (pendingVaultQuestion && !answersInChat) ||
               localSkillTurnPolicy?.forceOrganize
@@ -8081,6 +8081,8 @@ class ChatView extends ItemView {
     resumeQuestion?: PendingVaultQuestion
     /** 文字类 Skill 只在聊天里交稿：回答完它的问题直接要成品，不逼它提交保存方案。 */
     answersInChat?: boolean
+    /** 用着普通 Skill 续写：除非他只说“继续”，上次读过的笔记不自动再发，由 AI 按他的话重新读。 */
+    rereadOnDemand?: boolean
     /** 只带标题的手边文件清单；有它就由 AI 自己申请读正文。 */
     scene?: SceneTurn
     /** 记录这一轮真正交给 AI 的内容，回答下面的回执由它生成。 */
@@ -8572,7 +8574,7 @@ class ChatView extends ItemView {
       if (cachedBatchResults.length > 0) appendToolResults(cachedBatchResults)
       const rehydratePaths = [
         ...new Set([
-          ...(!task.batch ? task.sourcePaths.map((item) => item.path) : []),
+          ...(!task.batch && !(input.rereadOnDemand && saysMoreThanContinue(input.question)) ? task.sourcePaths.map((item) => item.path) : []),
           ...(task.targetPath ? [task.targetPath] : []),
         ]),
       ].filter((path) => !this.isExcluded(path)).slice(0, 6)

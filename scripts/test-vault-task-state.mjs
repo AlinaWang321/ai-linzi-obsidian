@@ -667,6 +667,9 @@ console.log('第11组 否定句 / 只读误判 / 短消息劫持 / 空承诺（0
   assert.equal(core.isVaultTaskContinuation('写一篇文章'), false)
   assert.equal(core.isVaultTaskContinuation('删掉这个文件'), false)
   assert.equal(core.isVaultTaskContinuation('今天天气怎样'), false)
+  // 光说继续的，才把上次读过的笔记自动再发一遍
+  for (const text of ['继续', '继续写吧', '可以，接着写', '对', '全部整理', '好的，继续。', '确认']) assert.equal(core.saysMoreThanContinue(text), false, text)
+  for (const text of ['继续写，别看《日记》', '继续，日记没授权你看', '可以，避开日记', '好，只用草稿', '继续，标题短一点']) assert.equal(core.saysMoreThanContinue(text), true, text)
   // ⑥ 空承诺豁免必须锚定，不能全句扫「需要/吗」
   assert.equal(core.isTrailingActionAnnouncement('我接下来会继续读取剩下的档案。'), true)
   assert.equal(core.isTrailingActionAnnouncement('我现在需要继续读取剩下的档案。'), true)
