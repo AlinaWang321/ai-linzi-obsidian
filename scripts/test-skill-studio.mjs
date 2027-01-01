@@ -391,6 +391,8 @@ for (const [text, path, refused] of [
 {
   const startedAt = Date.now()
   for (const unit of ['不要读日记', '不要读我的', '日记', '不要读 a/']) localSkillCore.refusesNamedFile(unit.repeat(20_000), '日记.md')
+  // 27 个连着的斜杠卡过 2.6 秒（2027-01-01）
+  for (const unit of ['/', '我/', '的', '这篇/', 'a/的/', '《', '笔记/']) for (const at of [20, 40, 60]) for (const head of ['不要读', '']) localSkillCore.refusesNamedFile(`${head}${unit.repeat(at)}\n一、日记`, '日记.md')
   assert.ok(Date.now() - startedAt < 200, '很长的输入不能卡住界面')
 }
 assert.equal(
@@ -1087,13 +1089,11 @@ assert.match(
   mainSource,
   /vaultAccess: true,/,
 )
-assert.match(mainSource, /!wasAboutOpenNote &&[^]{0,400}scopedLocalSkillInputContext\(text, localSkill\.name\)/)
+assert.match(mainSource, /!passageInMessage &&[^]{0,400}scopedLocalSkillInputContext\(text, localSkill\.name\)/)
 assert.match(mainSource, /if \(refusesNamedFile\(question, resolution\.path\)\) return undefined\s*const file = this\.app\.vault\.getAbstractFileByPath\(resolution\.path\)/)
 // 正式版不会带出去的正文，新规则也不能带：经营周报不放开；只是说不用打开的那篇时，不改成按文件名找另一份。
 assert.match(mainSource, /!\(flexibleSkill && this\.plugin\.skillNotesCached\(\) && pointsBeyondOpenNote/)
-assert.match(mainSource, /const looserSource = Boolean\(flexibleSkill\) && atSend\.nothingAttached && localSkillTurnPolicy\?\.output !== 'update-current-note'/)
 assert.match(mainSource, /nothingAttached: this\.authorizedContentPaths\.length === 0 && this\.uploadedSpreadsheetAttachments\.length === 0 &&\s*!this\.longDocumentPath && imageAttachments\.length === 0/)
-assert.match(mainSource, /!noteContext &&\s*!wasAboutOpenNote &&\s*!allUserContentSourceDenied/)
 assert.match(mainSource, /localSkillHasPrimaryInput \|\| skillUpdaterTurn\s*\? undefined\s*:\s*await this\.authorizedContentContext/)
 assert.match(
   mainSource,
@@ -1245,7 +1245,7 @@ assert.match(
 )
 assert.match(
   runSendTurnSource,
-  /const passageInMessage = looserSource && !noteContext && !currentNoteSourceDenied && !singleIllustrationIntent &&\s*mayCarryOwnPassage\(text\)\s*if \(currentNoteRequested && !noteContext && !passageInMessage\) \{\s*throw new Error\('没有读取到目标笔记/,
+  /const passageInMessage = Boolean\(flexibleSkill\) && atSend\.nothingAttached && !noteContext && !currentNoteSourceDenied &&\s*!singleIllustrationIntent && localSkillTurnPolicy\?\.output !== 'update-current-note' && mayCarryOwnPassage\(text\)\s*if \(currentNoteRequested && !noteContext && !passageInMessage\) \{\s*throw new Error\('没有读取到目标笔记/,
   '只有本轮真正要求当前笔记时，才能触发 Markdown 标签页门禁',
 )
 assert.match(

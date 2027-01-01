@@ -390,7 +390,6 @@ import {
   mayCarryOwnPassage,
   namesCurrentNote,
   refusesCurrentNote,
-  withoutNoteParts,
   resolveCurrentNoteReference,
   keepStrongestSources,
   selectLockedConversationSource,
@@ -6448,18 +6447,12 @@ class ChatView extends ItemView {
       const singleIllustrationIntent = isSingleArticleIllustrationIntent(text)
       const recentCurrentNotePath = this.recentCurrentNotePath()
       const allUserContentSourceDenied = isAllUserContentSourceExplicitlyDenied(text)
-      const plainlyDenied = allUserContentSourceDenied || isCurrentNoteSourceExplicitlyDenied(text)
+      const currentNoteSourceDenied =
+        allUserContentSourceDenied || isCurrentNoteSourceExplicitlyDenied(text)
       // 经营周报、咨询闭环各有固定流程，会自己收集资料：下面几条新规则都不套用，和 0.7.133 完全一样。
       const flexibleSkill = localSkill?.name !== CONSULTATION_WORKFLOW_SKILL_NAME && localSkill?.name !== WEEKLY_BUSINESS_DASHBOARD_SKILL_NAME
         ? localSkill
         : undefined
-      // 带着附件时也不套用：正式版没打开笔记会停下的话，现在不能把附件发出去。
-      const looserSource = Boolean(flexibleSkill) && atSend.nothingAttached && localSkillTurnPolicy?.output !== 'update-current-note'
-      const currentNoteSourceDenied = plainlyDenied || (looserSource && (
-        refusesCurrentNote(withoutNoteParts(text)) ||
-        // “继续改这篇，不要读《客户名单》”：此刻打开的正是客户名单，就不带。
-        (!recentCurrentNotePath && Boolean(atSend.currentPath) && refusesNamedFile(text, atSend.currentPath ?? ''))
-      ))
       // “处理当前笔记”按钮锁定的那一篇；用户在同一句里又说不用它时，以说的为准。
       const starterPath = currentNoteSourceDenied ? '' : atSend.starterPath
       const currentNoteReference = starterPath
@@ -6528,15 +6521,10 @@ class ChatView extends ItemView {
       if (starterPath && currentNoteRequested && !noteContext) {
         throw new Error(`《${sceneFileTitle(starterPath)}》已经移动、改名或是空白笔记，没有发送。请重新打开它再试。`)
       }
-      // 一篇都没打开，要改的文字可能就贴在这句话里：交给 Skill 看，不拦下来，也不再按文件名去找别的笔记。
+      // 一篇都没打开、也没带附件，要改的文字可能就贴在这句话里：交给 Skill 看，不拦下来，也不按文件名去找别的笔记。
       // 打开着笔记时照旧带上那篇：不带就没记住是哪一篇，下一轮“继续改这篇”会跟到后来打开的笔记上。
-      // 0.7.133 会带打开的那篇（没有就停下）的话，现在不带它也别改成按文件名去带另一份。
-      const wasAboutOpenNote = !plainlyDenied && (
-        Boolean(atSend.starterPath) || singleIllustrationIntent || localSkillTurnPolicy?.output === 'update-current-note' ||
-        resolveCurrentNoteReference(text, Boolean(recentCurrentNotePath)) !== 'none'
-      )
-      const passageInMessage = looserSource && !noteContext && !currentNoteSourceDenied && !singleIllustrationIntent &&
-        mayCarryOwnPassage(text)
+      const passageInMessage = Boolean(flexibleSkill) && atSend.nothingAttached && !noteContext && !currentNoteSourceDenied &&
+        !singleIllustrationIntent && localSkillTurnPolicy?.output !== 'update-current-note' && mayCarryOwnPassage(text)
       if (currentNoteRequested && !noteContext && !passageInMessage) {
         throw new Error('没有读取到目标笔记。请先点开要处理的笔记，再重新发送这条要求。')
       }
@@ -6550,7 +6538,7 @@ class ChatView extends ItemView {
         localSkill &&
         localSkillHasPrimaryInput &&
         !noteContext &&
-        !wasAboutOpenNote &&
+        !passageInMessage &&
         !allUserContentSourceDenied &&
         (
           !currentNoteSourceDenied ||
