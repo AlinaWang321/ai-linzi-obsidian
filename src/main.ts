@@ -22,7 +22,7 @@ import {
   type SceneForApi,
   type VaultReadAccess,
 } from './scene-files'
-import { asksToSave, pointsBeyondOpenNote, SKILL_NOTES_LIMITS, type SkillNotesDeps } from './skill-notes'
+import { asksToSave, pointsBeyondOpenNote, type SkillNotesDeps } from './skill-notes'
 import { readReceiptParts, READ_RECEIPT_MAX_MORE, ReadLedger, type ReadReceipt } from './read-receipt'
 import { VAULT_WORK_NAMES, runVaultWorkTool, recordWorkRead } from './vault-work-tools'
 /**
@@ -2896,9 +2896,9 @@ export default class AiLinziPlugin extends Plugin {
       ask: (body) => this.api('/api/plugin/v1/skills/gather-notes', { method: 'POST', body }),
       search: async (query) => {
         const { results } = await this.vaultSearch.searchForAgent(query, {
-          broad: true, maxSources: 8, maxExcerptChars: SKILL_NOTES_LIMITS.excerpt, maxTotalChars: 8_000, isDenied: blocked,
+          broad: true, maxSources: 8, isDenied: blocked,
         })
-        return results.filter((one) => !blocked(one.path)).map(({ path, excerpt }) => ({ path, excerpt }))
+        return results.map((one) => one.path).filter((path) => !blocked(path))
       },
       read: async (path, maxChars) => {
         if (blocked(path)) throw new Error('这份文件不能读')

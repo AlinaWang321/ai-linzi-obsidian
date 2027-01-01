@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { build } from 'esbuild'
 const out = await build({ entryPoints: [new URL('../src/skill-notes.ts', import.meta.url).pathname], bundle: true, write: false, format: 'esm', platform: 'node', external: ['obsidian'] })
-const { chooseSkillNotes, holdsSomethingBack, mentionsRefusal, pointsAtOpenNote, openNoteStance, pointsBeyondOpenNote, refusesAllNotes, skillNotesQuestion } = await import(`data:text/javascript;base64,${Buffer.from(out.outputFiles[0].text).toString('base64')}`)
+const { chooseSkillNotes, mentionsRefusal, pointsAtOpenNote, openNoteStance, pointsBeyondOpenNote, refusesAllNotes, skillNotesQuestion } = await import(`data:text/javascript;base64,${Buffer.from(out.outputFiles[0].text).toString('base64')}`)
 
 const vault = { '定价/陪跑为什么涨价.md': '我把陪跑从 9800 涨到 12800', '客户/何姐.md': '何姐想转行', '长/长文.md': '长'.repeat(50_000), '坏/打不开.md': null }
 const current = { path: '日记/今天.md', title: '今天', text: '今天下雨' }
@@ -9,7 +9,7 @@ const run = async (request, answers, { blocked = () => false, ...extra } = {}) =
   const asked = [], searched = []
   const result = await chooseSkillNotes({ skill: 'wechat-writer', request, current, ...extra }, {
     ask: async (body) => { asked.push(structuredClone(body)); const one = answers.shift(); if (one instanceof Error) throw one; return { useCurrent: false, queries: [], use: [], missing: '', ...one } },
-    search: async (query) => { searched.push(query); return Object.keys(vault).filter((path) => query.split(' ').some((word) => path.includes(word) || vault[path]?.includes(word))).map((path) => ({ path, excerpt: (vault[path] ?? '').slice(0, 2_000) })) },
+    search: async (query) => { searched.push(query); return Object.keys(vault).filter((path) => query.split(' ').some((word) => path.includes(word) || vault[path]?.includes(word))) },
     read: async (path, max) => { if (vault[path] === null) throw new Error('打不开'); return { text: vault[path].slice(0, max), partial: vault[path].length > max } },
     describe: (path) => ({ title: path.split('/').at(-1).replace('.md', ''), folder: path.split('/')[0], date: '2026-12-01', ...(path.startsWith('AI霖子输出/') ? { draft: true } : {}) }),
     progress: () => {},
@@ -139,40 +139,29 @@ for (const request of ['写涨价，打开的那个文档不需要', '写涨价�
   const { result } = await run('不要用这篇，参考涨价复盘写', [{ queries: ['涨价'] }, { use: ['n1'] }], { current: { ...current, text: '字'.repeat(196_000) }, maxTotal: 195_000 })
   assert.equal(result.notes.length, 1)
 }
-// 点名说了不看的：连标题都不给；话里有“某样东西别看”的意思，别的也只给标题，挑中了才读正文
+// AI 挑中之前，搜到的内容一个字都不发：只给标题、文件夹、日期和搜到它的词。“别看某一篇”的说法认不全，不能靠认说法来挡
 {
-  vault['日记/涨价日记.md'] = '涨价这件事我很怕'
-  const { result, asked } = await run('参考涨价复盘，别看《涨价日记》', [{ queries: ['涨价'] }, { use: ['n1'] }])
-  assert.deepEqual(asked[1].candidates.map((one) => [one.title, one.excerpt]), [['陪跑为什么涨价', '']])
-  assert.equal(result.notes[0].text, vault['定价/陪跑为什么涨价.md'])
-  for (const request of ['参考涨价复盘，不允许看涨价那份日记', '写涨价，《涨价日记》千万不要动', '写涨价，日记不能外传', '参考我的涨价复盘，日记就不要带上了', '写涨价，《涨价日记》是我的私人内容', '写涨价，日记除外', '写涨价，除了日记别的都能用']) {
-    const one = await run(request, [{ queries: ['涨价'] }, {}]); assert.ok(one.asked[1].candidates.every((item) => item.excerpt === ''), request)
+  vault['日记/涨价日记.md'] = '涨价这件事我很怕'; vault['日记/2026-12-31.md'] = '涨价前一晚没睡'
+  for (const said of ['写为什么陪跑涨价', '参考涨价复盘，你没权限看那篇日记', '参考涨价复盘，避开《2026-12-31》那篇', '写涨价，《涨价日记》你就当没见过']) {
+    const { asked } = await run(said, [{ queries: ['涨价', '陪跑'] }, {}])
+    assert.ok(asked[1].candidates.length > 0, said)
+    for (const one of asked[1].candidates) { assert.match(one.excerpt, /^搜到它的词：/, said); assert.ok(!/很怕|没睡|9800/.test(JSON.stringify(one)), said) }
+  }
+  assert.equal((await run('写涨价', [{ queries: ['涨价', '陪跑'] }, {}])).asked[1].candidates.find((one) => one.title === '陪跑为什么涨价').excerpt, '搜到它的词：涨价、陪跑')
+  // 点名说了不看、又认得出来的：连标题都不给
+  for (const said of ['别看', '不允许看', '不能用', '严禁参考', '不希望你看']) {
+    const { asked } = await run(`参考涨价复盘，${said}《涨价日记》`, [{ queries: ['涨价'] }, {}]); assert.ok(!asked[1].candidates.some((one) => one.title === '涨价日记'), said)
   }
   const open = await run('写涨价，别看涨价日记', [{}], { current: { path: '日记/涨价日记.md', title: '涨价日记', text: '涨价这件事我很怕' } })
   assert.ok(!('current' in open.asked[0]), '打开的就是他说不要看的那篇')
   const only = await run('除了陪跑为什么涨价都别看，写涨价', [{ queries: ['涨价'] }, { use: ['n1'] }])
   assert.equal(only.result.notes[0]?.path, '定价/陪跑为什么涨价.md', '只许看这一篇，不能反过来拦掉它')
-  delete vault['日记/涨价日记.md']
-}
-{
-  vault['日记/涨价日记.md'] = '涨价这件事我很怕'
-  for (const said of ['不允许看', '不能用', '严禁参考', '不希望你看']) {
-    const { asked } = await run(`参考涨价复盘，${said}《涨价日记》`, [{ queries: ['涨价'] }, {}]); assert.ok(!asked[1].candidates.some((one) => one.title === '涨价日记'), said)
+  // 以前太长写不了的那篇，不管怎么说都不先发开头
+  for (const said of ['参考涨价复盘写', '参考涨价复盘，当前笔记我没授权你看', '根据当前笔记写']) {
+    const long = await run(said, [{}], { current: { ...current, text: '字'.repeat(200_001) } }); assert.ok(!long.asked[0].current?.text, said); assert.equal(long.result.sawCurrent, false)
   }
-  delete vault['日记/涨价日记.md']
+  delete vault['日记/涨价日记.md']; delete vault['日记/2026-12-31.md']
 }
-assert.notEqual(openNoteStance('把当前笔记写成公众号，不要用这篇文章的原标题'), 'refuse'); assert.equal(openNoteStance('不要用这篇文章的内容，写涨价'), 'refuse')
-// 话里提到名字的那篇，不管怎么说的，片段都不先发；没提到名字的照样给片段
-{
-  for (const said of ['你没权限看', '你就当没见过', '我只想自己知道', '参考一下']) {
-    const { asked } = await run(`写涨价，《陪跑为什么涨价》${said}`, [{ queries: ['涨价'] }, {}])
-    assert.ok(asked[1].candidates.every((one) => one.excerpt === ''), said)
-  }
-  assert.ok((await run('写陪跑的价格', [{ queries: ['涨价'] }, {}])).asked[1].candidates[0].excerpt)
-  const long = await run('参考涨价复盘写', [{}], { current: { ...current, text: '字'.repeat(200_001) } })
-  assert.ok(!long.asked[0].current.text); assert.equal(long.result.sawCurrent, false)
-}
-for (const text of ['写一篇为什么我不做训练营了', '结合我以前写过的内容，写一篇为什么别海投', '写得不要太官方，参考我的复盘', '别人都说要涨价，结合我的复盘写', '我不看好海投，参考我的口播写']) assert.ok(!holdsSomethingBack(text), text)
 // 点过 × 的：不发片段；半路才点的，已经读到的也拿掉
 {
   const price = '定价/陪跑为什么涨价.md'
@@ -189,4 +178,9 @@ for (const text of ['写涨价，不要看我的笔记', '参考下面这段写�
 for (const text of ['不要看客户笔记，结合我的复盘写', '写涨价', '参考《谈薪话术》，别的笔记不要看']) assert.ok(!refusesAllNotes(text), text)
 for (const text of ['就用这篇，别用别的', '用这篇', '别用太正式的语气改这篇，就用这篇写',  '把这篇写成公众号', '根据当前笔记写', '用打开的那篇写', '用正在看的笔记写']) assert.ok(pointsAtOpenNote(text), text)
 for (const text of ['这篇文章写给新手看', '不要看当前笔记', '别用这篇，写涨价', '写一篇讲涨价的', '写三篇', '我想写这件事', '参考我之前那篇涨价']) assert.ok(!pointsAtOpenNote(text), text)
+{
+  const { readFileSync } = await import('node:fs')
+  const actions = readFileSync(new URL('../src/actions.ts', import.meta.url), 'utf8')
+  assert.match(actions, /if \(asked\.length > LIMITS\.WECHAT_TOPIC_MAX\) \{[\s\S]{0,240}?return\s*\}[\s\S]{0,120}?await pickSkillNotes/, '要求太长先停下，打开的笔记还没发出去')
+}
 console.log('✓ 技能按钮找笔记：先听用户的，再看材料够不够，找不到就问')

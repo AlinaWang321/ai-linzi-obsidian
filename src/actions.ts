@@ -706,6 +706,11 @@ async function writeWechatWithNotes(plugin: AiLinziPlugin, opened: TFile | null,
 const preparingWechatArticle = new WeakSet<AiLinziPlugin>()
 
 async function pickNotesThenWrite(plugin: AiLinziPlugin, asked: string, file: TFile | null, blocked: (path: string) => boolean) {
+  // 太长就先停下，别等打开的笔记发给 AI 看过了才说。
+  if (asked.length > LIMITS.WECHAT_TOPIC_MAX) {
+    new Notice(`❌ 公众号写作：要求共 ${asked.length.toLocaleString('zh-CN')} 字，超过 ${LIMITS.WECHAT_TOPIC_MAX.toLocaleString('zh-CN')} 字上限，请精简后重试`, 8000)
+    return
+  }
   const text = file ? (await plugin.app.vault.cachedRead(file)).trim() : ''
   const picked = await pickSkillNotes(plugin, {
     skill: 'wechat-writer',
