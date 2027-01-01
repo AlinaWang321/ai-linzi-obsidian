@@ -34,6 +34,9 @@ import { VaultImageBrowserModal } from './vault-image-browser'
 import { generateXhsCardPackage, XhsCardGalleryModal } from './xhs-cards'
 import { pickXhsCardStyle } from './xhs-style-picker'
 import { selectTranscriptSource } from './transcript-source'
+import { chooseSkillNotes, openNoteStance, skillNotesQuestion, SKILL_NOTES_LIMITS, SUPPLEMENT, withoutBlocked, type NoteAwareSkill, type SkillNote, type SkillNotesResult } from './skill-notes'
+import { EXCLUDED_CURRENT_NOTE_MESSAGE } from './scene-files'
+import type { ReadReceipt, ReadReceiptItem } from './read-receipt'
 import type { LocalSkillRunState } from './local-skill-status'
 
 // ── 与服务端对齐的常量 ─────────────────────────────
@@ -231,6 +234,8 @@ interface OutputSpec {
   body: string
   /** 来源笔记(wikilink 关联) */
   sourceNote?: TFile
+  /** 另外参考的笔记，只写进「关联笔记」 */
+  relatedNotes?: TFile[]
   /** 文章辅助信息写进 frontmatter，不混入可发布正文 */
   summary?: string
   titleCandidates?: string[]
@@ -277,6 +282,8 @@ export async function writeOutput(plugin: AiLinziPlugin, spec: OutputSpec): Prom
   const sourceFm = spec.sourceNote
     ? app.metadataCache.getFileCache(spec.sourceNote)?.frontmatter
     : null
+  const linked = [...(spec.sourceNote ? [spec.sourceNote] : []), ...(spec.relatedNotes ?? [])]
+    .map((file) => `[[${file.path}|${file.basename}]]`)
   const sourceContentId =
     typeof sourceFm?.['内容ID'] === 'string' ? sourceFm['内容ID'].trim() : ''
   const fm = [
@@ -292,9 +299,7 @@ export async function writeOutput(plugin: AiLinziPlugin, spec: OutputSpec): Prom
     spec.recoveryRequestId
       ? `AI霖子任务ID: ${JSON.stringify(spec.recoveryRequestId)}`
       : null,
-    spec.sourceNote
-      ? `关联笔记: ${JSON.stringify(`[[${spec.sourceNote.path}|${spec.sourceNote.basename}]]`)}`
-      : null,
+    linked.length > 0 ? `关联笔记: ${JSON.stringify(linked.length === 1 ? linked[0] : linked)}` : null,
     spec.sourceNote ? `来源路径: ${JSON.stringify(spec.sourceNote.path)}` : null,
     sourceContentId ? `来源内容ID: ${JSON.stringify(sourceContentId)}` : null,
     `发布日期: `,
@@ -388,17 +393,19 @@ class PromptModal extends Modal {
 interface TopicRadarOptions {
   audience: string
   useCurrentNote: boolean
+  wantedNotes: string
 }
 
 /** 选题雷达默认只使用云端定位与知识库；当前笔记必须由用户在本弹窗主动授权。 */
 class TopicRadarModal extends Modal {
   private audience: string
   private useCurrentNote = false
+  private wantedNotes = ''
   private submitted = false
   private resolve!: (value: TopicRadarOptions | null) => void
   readonly result: Promise<TopicRadarOptions | null>
 
-  constructor(app: App, defaultAudience: string, private noteName?: string) {
+  constructor(app: App, defaultAudience: string, private noteName?: string, private canFindNotes = false) {
     super(app)
     this.audience = defaultAudience
     this.result = new Promise((resolve) => (this.resolve = resolve))
@@ -430,6 +437,15 @@ class TopicRadarModal extends Modal {
           .onChange((value) => (this.useCurrentNote = value)),
       )
 
+    if (this.canFindNotes) {
+      const block = this.contentEl.createDiv({ cls: 'ai-linzi-prompt-block' })
+      block.createDiv({ text: '想结合哪些笔记？（选填）', cls: 'setting-item-name' })
+      block.createDiv({ text: '例：最近两个月的咨询记录、讲涨价的那几篇。留空就不去翻别的笔记。', cls: 'setting-item-description' })
+      const textarea = block.createEl('textarea', { cls: 'ai-linzi-prompt-textarea' })
+      textarea.rows = 2
+      textarea.addEventListener('input', () => (this.wantedNotes = textarea.value))
+    }
+
     new Setting(this.contentEl).addButton((button) =>
       button
         .setButtonText('生成选题')
@@ -439,6 +455,7 @@ class TopicRadarModal extends Modal {
           this.resolve({
             audience: this.audience.trim(),
             useCurrentNote: this.useCurrentNote,
+            wantedNotes: this.wantedNotes.trim(),
           })
           this.close()
         }),
@@ -461,11 +478,16 @@ function runningNotice(label: string): Notice {
 export async function runTopicRadar(plugin: AiLinziPlugin, isExcluded?: (path: string) => boolean) {
   const current = plugin.rememberCurrentMarkdownFile()
   // 当前笔记点过 ×：弹窗照常能用，只是不提供“使用当前笔记”。
-  const activeFile = current && isExcluded?.(current.path) ? null : current
+  // 点下去就记住是哪个对话的 ×，中途切走也按它算。
+  const mayNotRead = plugin.skillNotesBlocked(isExcluded)
+  const notesOn = await plugin.skillNotesEnabled()
+  const blocked = notesOn ? mayNotRead : isExcluded
+  const activeFile = current && blocked?.(current.path) ? null : current
   const input = await new TopicRadarModal(
     plugin.app,
     plugin.settings.defaultNiche,
     activeFile?.name,
+    notesOn,
   ).result
   if (!input) return
 
@@ -478,14 +500,29 @@ export async function runTopicRadar(plugin: AiLinziPlugin, isExcluded?: (path: s
   const note = input.useCurrentNote ? await readNoteSnapshot(plugin, activeFile) : null
   if (input.useCurrentNote && !note) return
 
+  const picked = input.wantedNotes
+    ? await pickSkillNotes(plugin, {
+        skill: 'topic-radar', label: '选题雷达', request: `想结合的笔记：${input.wantedNotes}`,
+        given: note, blocked: mayNotRead, openPath: current?.path,
+      })
+    : undefined
+  if (picked === null) return
+  if (picked && note && blocked?.(note.file.path)) {
+    new Notice(EXCLUDED_CURRENT_NOTE_MESSAGE, 7000)
+    if (picked.statusId) void plugin.updateSkillStatus('选题雷达 · 已停下，没有发送。', picked.statusId)
+    return
+  }
+
   const n = runningNotice('选题雷达')
   try {
     const text = await plugin.apiText('/api/plugin/v1/skills/topic-radar', {
       method: 'gap',
       niche: audience || undefined,
       sourceMaterial: note ? stripFrontmatter(note.text) : undefined,
+      ...(picked ? { context: picked.request, notes: picked.fresh().sent } : {}),
     })
     await writeOutput(plugin, {
+      relatedNotes: picked?.files.filter((file) => file.path !== note?.file.path),
       skill: '选题雷达',
       platform: '通用',
       title: `选题雷达_${note?.file.basename || audience || '定位与知识库'}`,
@@ -493,15 +530,136 @@ export async function runTopicRadar(plugin: AiLinziPlugin, isExcluded?: (path: s
       sourceNote: note?.file,
     })
     new Notice('✅ 选题已生成并落盘')
+    if (picked?.statusId) void plugin.updateSkillStatus(`✅ 选题雷达 · 选题写好了。${picked.remark}`, picked.statusId, picked.receipt)
+    else if (notesOn && note && !picked) plugin.reportSkillStatus('✅ 选题雷达 · 选题写好了。', undefined, undefined, { items: [readItem(note)] })
   } catch (e) {
+    if (picked?.statusId) void plugin.updateSkillStatus(`❌ 选题雷达 · ${friendlyErrorMessage(e instanceof Error ? e.message : String(e))}`, picked.statusId)
     new Notice(`❌ 选题雷达:${e instanceof Error ? e.message : String(e)}`, 8000)
   } finally {
     n.hide()
   }
 }
 
-export async function runWechatWriter(plugin: AiLinziPlugin) {
-  const note = await getActiveNote(plugin)
+interface PickedSkillNotes {
+  /** 用户的要求，加上后来补的几句。 */
+  request: string
+  /** 发出去之前那一刻再取：中途点过 × 的已经拿掉。 */
+  fresh: () => { material?: string; sent: Pick<SkillNote, 'title' | 'folder' | 'date' | 'text' | 'draft'>[] }
+  files: TFile[]
+  usedCurrent: boolean
+  statusId?: string
+  /** 一句话说清这次用没用笔记；用了哪几篇写在 receipt 里。 */
+  remark: string
+  receipt?: ReadReceipt
+}
+
+const readItem = (one: { file: TFile; text: string }): ReadReceiptItem =>
+  ({ title: one.file.basename, path: one.file.path, kind: 'read', full: true, fromStart: one.text.length, chars: one.text.length })
+
+function skillNotesReceipt(
+  result: SkillNotesResult,
+  current: { file: TFile; text: string } | null,
+  given: { file: TFile; text: string } | null,
+): { remark: string; receipt?: ReadReceipt } {
+  const items: ReadReceiptItem[] = [
+    ...[given, result.useCurrent ? current : null].flatMap((one) => one ? [readItem(one)] : []),
+    ...result.notes.map((note) => ({
+      title: note.title, path: note.path, kind: 'read' as const, full: !note.partial, fromStart: note.text.length, chars: note.text.length,
+    })),
+  ]
+  const remark = [
+    result.failed ? '这次没能去翻你的笔记。' : result.missing ? `没找到「${result.missing}」。` : '',
+    current && result.sawCurrent && !result.useCurrent ? `看过打开的《${current.file.basename}》${current.text.length > SKILL_NOTES_LIMITS.current ? '的开头' : ''}，和这次要写的无关，没有用。` : '',
+    items.length === 0 && !result.searched && !result.sawCurrent ? '这次只用了你写的内容，没有看笔记。' : '',
+  ].join('')
+  return { remark, ...(items.length > 0 || (result.searched && !result.failed) ? { receipt: { items, ...(items.length === 0 ? { searchedNothing: true as const } : {}) } } : {}) }
+}
+
+/** 动笔前先定这次用哪几篇笔记；用户中途取消返回 null。 */
+async function pickSkillNotes(plugin: AiLinziPlugin, options: {
+  skill: NoteAwareSkill
+  label: string
+  request: string
+  current?: { file: TFile; text: string } | null
+  /** 用户在弹窗里自己勾上的那篇，一定会用。 */
+  given?: { file: TFile; text: string } | null
+  /** 没当素材给、只是开着的那篇：说了不要用它，搜索时也跳过。 */
+  openPath?: string
+  blocked: (path: string) => boolean
+}): Promise<PickedSkillNotes | null> {
+  const { skill, label, current = null, given = null } = options
+  const material = current ? stripFrontmatter(current.text).trim() : ''
+  const statusId = plugin.reportSkillStatus(`⚙️ ${label} · 正在看这次要用哪些笔记…`)
+  // 面板没开就不一步步弹提示，写完再说。
+  const show = (text: string, receipt?: ReadReceipt) => { if (statusId) void plugin.updateSkillStatus(text, statusId, receipt) }
+  const deps = plugin.skillNotesDeps(options.blocked, (text) => show(`⚙️ ${label} · ${text}`))
+  const choose = (request: string) => chooseSkillNotes({
+    skill,
+    request,
+    ...(current && material ? { current: { path: current.file.path, title: current.file.basename, text: material, draft: deps.describe(current.file.path).draft } } : {}),
+    ...(options.openPath ? { openPath: options.openPath } : {}),
+    maxTotal: LIMITS.WECHAT_MATERIAL_MAX - (given?.text.length ?? 0) - 5_000,
+  }, deps)
+
+  let request = options.request
+  let result = await choose(request)
+  // 补了话就按最新说的重新看一遍；这时一点能用的都没有才再问，留空就用现有的材料写。
+  const nothing = () => result.notes.length === 0 && !result.useCurrent
+  for (let question; (question = skillNotesQuestion(result)) && (request === options.request || nothing());) {
+    show(`${label} · ${question}等你在弹窗里决定。`)
+    const more = await new PromptModal(plugin.app, label, '继续', [{
+      key: 'more',
+      label: '要不要补几句？（选填）',
+      desc: `${question}\n记得的经历、数字、想法，或者想用哪篇笔记，都可以写在这里；不写就用现有的材料继续。` +
+        (!current ? '' : result.useCurrent
+          ? `\n会用上打开的《${current.file.basename}》，不想用就写一句「不要用这篇」。`
+          : openNoteStance(request) === 'refuse' ? '' : `\n要用打开的《${current.file.basename}》，写一句「用这篇」。`),
+      multiline: true,
+    }]).result
+    if (!more) {
+      show(`${label} · 已取消。`)
+      return null
+    }
+    const said = more.more.trim()
+    if (!said) break
+    request += SUPPLEMENT + said
+    show(`⚙️ ${label} · 正在按你补充的再看一遍…`)
+    result = await choose(request)
+  }
+  const settled = () => withoutBlocked(result, current?.file.path, deps.blocked)
+  result = settled()
+  const receipt = skillNotesReceipt(result, current, given)
+  show(`⚙️ ${label} · 正在写…`, receipt.receipt)
+  return {
+    request,
+    fresh: () => {
+      const now = settled()
+      return {
+        material: now.useCurrent ? material : undefined,
+        sent: now.notes.map(({ title, folder, date, text, draft }) => ({ title, folder, date, text, ...(draft ? { draft } : {}) })),
+      }
+    },
+    files: result.notes.map((note) => plugin.app.vault.getAbstractFileByPath(note.path)).filter((file): file is TFile => file instanceof TFile),
+    usedCurrent: result.useCurrent,
+    statusId,
+    ...receipt,
+  }
+}
+
+export async function runWechatWriter(
+  plugin: AiLinziPlugin,
+  isExcluded?: (path: string) => boolean,
+  said = '',
+) {
+  // 点下去就锁定打开的那篇；等开关的这一下切到别的笔记，也不会换成别的。
+  const opened = plugin.rememberCurrentMarkdownFile()
+  const blocked = plugin.skillNotesBlocked(isExcluded)
+  if (await plugin.skillNotesEnabled()) return writeWechatWithNotes(plugin, opened, blocked, said)
+  if (opened && isExcluded?.(opened.path)) {
+    new Notice(EXCLUDED_CURRENT_NOTE_MESSAGE, 7000)
+    return
+  }
+  const note = await readNoteSnapshot(plugin, opened)
   if (!note) return
   const input = await new PromptModal(plugin.app, '公众号写作 · 当前笔记作素材', '开始写作', [
     {
@@ -512,17 +670,87 @@ export async function runWechatWriter(plugin: AiLinziPlugin) {
     },
   ]).result
   if (!input) return
+  if (wechatWriterBusy(plugin)) return
+  await submitWechatArticle(plugin, {
+    topic: input.topic.trim(),
+    material: stripFrontmatter(note.text),
+    sourcePath: note.file.path,
+  })
+}
 
-  if (plugin.getPendingWechatWriterJob()) {
-    new Notice('上一篇公众号文章仍在后台生成；联网后会自动取回，请不要重复发起。', 8000)
-    void recoverPendingWechatWriter(plugin)
-    return
+/** 用户说想写什么，再决定用哪几篇笔记；没打开笔记也能写。 */
+async function writeWechatWithNotes(plugin: AiLinziPlugin, opened: TFile | null, blocked: (path: string) => boolean, said = '') {
+  const file = opened && !blocked(opened.path) ? opened : null
+  const input = await new PromptModal(plugin.app, '公众号写作', '开始写作', [
+    {
+      key: 'topic',
+      label: '想写什么？',
+      desc: '想法、观点、经历都写进来，写得越多越像你。\n想参考以前的笔记，说一下是哪方面；只用这里写的，加一句「不要看我的笔记」。' +
+        (file ? `\n现在打开的《${file.basename}》，和这次要写的有关才会用。` : ''),
+      initial: said,
+      multiline: true,
+      required: true,
+    },
+  ]).result
+  if (!input || wechatWriterBusy(plugin)) return
+  preparingWechatArticle.add(plugin)
+  try {
+    await pickNotesThenWrite(plugin, input.topic.trim(), file, blocked)
+  } finally {
+    preparingWechatArticle.delete(plugin)
   }
+}
 
+/** 正在找笔记、还没把写作请求发出去：这时再点一次，两篇会抢同一条恢复记录。 */
+const preparingWechatArticle = new WeakSet<AiLinziPlugin>()
+
+async function pickNotesThenWrite(plugin: AiLinziPlugin, asked: string, file: TFile | null, blocked: (path: string) => boolean) {
+  const text = file ? (await plugin.app.vault.cachedRead(file)).trim() : ''
+  const picked = await pickSkillNotes(plugin, {
+    skill: 'wechat-writer',
+    label: '公众号写作',
+    request: asked,
+    current: file && text ? { file, text } : null,
+    blocked,
+  })
+  if (!picked) return
+  await submitWechatArticle(plugin, {
+    // 云端要求题目至少 10 个字，用户只写两三个字也要能写。
+    topic: picked.request.length < 10 ? `写一篇公众号文章，主题是：${picked.request}` : picked.request,
+    fresh: picked.fresh,
+    sourcePath: picked.usedCurrent && file ? file.path : '',
+    relatedPaths: picked.files.map((one) => one.path),
+    statusId: picked.statusId,
+    remark: picked.remark,
+    receipt: picked.receipt,
+  })
+}
+
+function wechatWriterBusy(plugin: AiLinziPlugin): boolean {
+  if (preparingWechatArticle.has(plugin)) {
+    new Notice('上一篇公众号文章还在写，写完再来一篇。', 8000)
+    return true
+  }
+  if (!plugin.getPendingWechatWriterJob()) return false
+  new Notice('上一篇公众号文章仍在后台生成；联网后会自动取回，请不要重复发起。', 8000)
+  void recoverPendingWechatWriter(plugin)
+  return true
+}
+
+async function submitWechatArticle(plugin: AiLinziPlugin, input: {
+  topic: string
+  material?: string
+  fresh?: PickedSkillNotes['fresh']
+  sourcePath: string
+  relatedPaths?: string[]
+  statusId?: string
+  remark?: string
+  receipt?: ReadReceipt
+}) {
+  const { topic, statusId } = input
+  const material = input.material ?? input.fresh?.().material ?? ''
   const n = runningNotice('公众号写作')
   try {
-    const topic = input.topic.trim()
-    const material = stripFrontmatter(note.text)
     if (topic.length > LIMITS.WECHAT_TOPIC_MAX) {
       throw new Error(`选题要求共 ${topic.length.toLocaleString('zh-CN')} 字，超过 ${LIMITS.WECHAT_TOPIC_MAX.toLocaleString('zh-CN')} 字上限；系统没有截取前半段，请精简后重试`)
     }
@@ -534,12 +762,16 @@ export async function runWechatWriter(plugin: AiLinziPlugin) {
       version: 1,
       requestId,
       topic,
-      sourcePath: note.file.path,
+      sourcePath: input.sourcePath,
       createdAt: Date.now(),
+      ...(input.relatedPaths?.length ? { relatedPaths: input.relatedPaths } : {}),
+      ...(statusId ? { statusId } : {}),
+      ...(input.remark ? { remark: input.remark } : {}),
     })
     const text = await plugin.apiText('/api/plugin/v1/skills/wechat-writer', {
       topic,
-      material,
+      // notes 有值（哪怕是空的）就表示走的是先定笔记的新流程，云端会加上“哪些能写成真事”。
+      ...(input.fresh ? { material: input.fresh().material ?? '', notes: input.fresh().sent } : { material }),
       clientRequestId: requestId,
     })
     await saveWechatWriterResult(plugin, plugin.getPendingWechatWriterJob(), text)
@@ -547,11 +779,13 @@ export async function runWechatWriter(plugin: AiLinziPlugin) {
     const rawMessage = e instanceof Error ? e.message : String(e)
     if (isWechatWriterRecoverableError(rawMessage) && plugin.getPendingWechatWriterJob()) {
       new Notice('你的网络或VPN不稳定，文章仍在后台生成；网络恢复后会自动取回。', 10000)
+      if (statusId) void plugin.updateSkillStatus('⚙️ 公众号写作 · 网络断了一下，文章还在后台写，联网后自动取回。', statusId)
       void recoverPendingWechatWriter(plugin)
     } else {
       await plugin.clearPendingWechatWriterJob()
       const message = friendlyErrorMessage(rawMessage)
       new Notice(`❌ 公众号写作：${message}`, 8000)
+      if (statusId) void plugin.updateSkillStatus(`❌ 公众号写作 · ${message}`, statusId)
     }
   } finally {
     n.hide()
@@ -562,9 +796,15 @@ export interface PendingWechatWriterJob {
   version: 1
   requestId: string
   topic: string
+  /** 打开的那篇；这次没用到就是空的。 */
   sourcePath: string
   createdAt: number
   phase?: 'waiting' | 'saving'
+  /** 另外找来的笔记，断网取回后照样能写进「关联笔记」。 */
+  relatedPaths?: string[]
+  /** 对话里那条进度，写完或失败都要回来更新它。 */
+  statusId?: string
+  remark?: string
 }
 
 type WechatWriterOperationResponse = {
@@ -587,9 +827,11 @@ export async function recoverPendingWechatWriter(plugin: AiLinziPlugin): Promise
       const job = plugin.getPendingWechatWriterJob()
       if (!job || job.requestId !== initialJob.requestId) return
       const ageMs = Date.now() - job.createdAt
+      const show = (text: string) => { if (job.statusId) void plugin.updateSkillStatus(text, job.statusId) }
       if (ageMs > WECHAT_WRITER_RECOVERY_MAX_AGE_MS) {
         await plugin.clearPendingWechatWriterJob(job.requestId)
         new Notice('上次公众号文章的临时恢复记录已过期，请重新生成。', 8000)
+        show('❌ 公众号写作 · 这篇的取回时间已经过了，请重新生成。')
         return
       }
       try {
@@ -603,6 +845,7 @@ export async function recoverPendingWechatWriter(plugin: AiLinziPlugin): Promise
         }
         if (data.status === 'failed') {
           await plugin.clearPendingWechatWriterJob(job.requestId)
+          show(`❌ 公众号写作 · ${data.error || '文章生成没有完成，请重新发起'}`)
           new Notice(`❌ 公众号写作：${data.error || '文章生成没有完成，请重新发起'}`, 8000)
           return
         }
@@ -613,11 +856,13 @@ export async function recoverPendingWechatWriter(plugin: AiLinziPlugin): Promise
           if (Date.now() - confirmedNotFoundAt >= 60_000) {
             await plugin.clearPendingWechatWriterJob(job.requestId)
             new Notice('上次请求没有到达服务器，请网络恢复后重新点击“公众号写作”。', 10000)
+            show('❌ 公众号写作 · 请求没有到达服务器，请重新点击“公众号写作”。')
             return
           }
         } else if (/已过期|请求失败\(410\)/.test(message)) {
           await plugin.clearPendingWechatWriterJob(job.requestId)
           new Notice('上次公众号文章的临时恢复记录已过期，请重新生成。', 8000)
+          show('❌ 公众号写作 · 这篇的取回时间已经过了，请重新生成。')
           return
         } else if (!isWechatWriterRecoverableError(message)) {
           console.error('[ai-linzi] wechat writer recovery check failed:', error)
@@ -653,6 +898,7 @@ async function saveWechatWriterResult(
   const article = prepareWechatArticle(text)
   if (!isCompleteWechatArticle(article)) {
     await plugin.clearPendingWechatWriterJob(job.requestId)
+    if (job.statusId) void plugin.updateSkillStatus('❌ 公众号写作 · 文章没有写完整，没有保存残稿，请重试。', job.statusId)
     throw new Error('文章没有完整生成到正文结尾和一句话摘要，系统没有写入残稿，请重试')
   }
 
@@ -663,6 +909,7 @@ async function saveWechatWriterResult(
   if (existing) {
     await plugin.clearPendingWechatWriterJob(job.requestId)
     if (recovered) new Notice('✅ 断网前生成的公众号文章已经在输出文件夹中。', 8000)
+    if (job.statusId) void plugin.updateSkillStatus(`✅ 公众号写作 · 《${existing.basename}》写好了。${job.remark ?? ''}`, job.statusId)
     return
   }
 
@@ -677,6 +924,9 @@ async function saveWechatWriterResult(
     summary: article.digest,
     titleCandidates: article.titleCandidates,
     sourceNote,
+    relatedNotes: (job.relatedPaths ?? [])
+      .map((path) => plugin.app.vault.getAbstractFileByPath(path))
+      .filter((file): file is TFile => file instanceof TFile),
     recoveryRequestId: job.requestId,
   })
   if (sourceNote) {
@@ -690,7 +940,13 @@ async function saveWechatWriterResult(
     }
   }
   await plugin.clearPendingWechatWriterJob(job.requestId)
-  new Notice(recovered ? '✅ 网络已恢复，公众号文章已自动取回并落盘。' : '✅ 公众号文章已生成并落盘')
+  // 面板没开就没有那条进度，用了哪几篇写在提示里。
+  const used = !job.statusId && job.relatedPaths?.length
+    ? `用了你的笔记：${job.relatedPaths.map((path) => `《${path.slice(path.lastIndexOf('/') + 1).replace(/\.[^.]+$/u, '')}》`).join('')}` : ''
+  new Notice([recovered ? '✅ 网络已恢复，公众号文章已自动取回并落盘。' : '✅ 公众号文章已生成并落盘', used].filter(Boolean).join('\n'), used ? 10000 : undefined)
+  if (job.statusId) {
+    void plugin.updateSkillStatus(`✅ 公众号写作 · 《${articleFile.basename}》写好了，已经打开。${job.remark ?? ''}`, job.statusId)
+  }
 }
 
 export async function runDistribute(plugin: AiLinziPlugin) {

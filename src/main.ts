@@ -22,6 +22,7 @@ import {
   type SceneForApi,
   type VaultReadAccess,
 } from './scene-files'
+import { asksToSave, pointsBeyondOpenNote, SKILL_NOTES_LIMITS, type SkillNotesDeps } from './skill-notes'
 import { readReceiptParts, READ_RECEIPT_MAX_MORE, ReadLedger, type ReadReceipt } from './read-receipt'
 import { VAULT_WORK_NAMES, runVaultWorkTool, recordWorkRead } from './vault-work-tools'
 /**
@@ -450,7 +451,7 @@ export const SKILL_ACTIONS: {
   fn: (p: AiLinziPlugin, isExcluded?: (path: string) => boolean) => Promise<void>
 }[] = [
   { id: 'topic-radar', name: '选题雷达:结合定位与知识库生成选题', fn: runTopicRadar },
-  { id: 'wechat-writer', name: '公众号写作:当前笔记作素材', fn: runWechatWriter },
+  { id: 'wechat-writer', name: '公众号写作:写成公众号长文', fn: runWechatWriter },
   {
     id: 'interview',
     name: '公众号原创访谈写作:AI 采访你 → 写成公众号长文',
@@ -635,6 +636,10 @@ interface PluginCapabilities {
       }
       /** 写东西前先翻用户的笔记；规则在云端，这里只用来决定要不要显示第一次的说明。 */
       searchFirst?: {
+        available?: boolean
+      }
+      /** 公众号写作、选题雷达动笔前可以自己去找笔记；没打开时只用当前笔记。 */
+      skillNotes?: {
         available?: boolean
       }
       currentNote?: {
@@ -913,7 +918,6 @@ function storedPendingWechatWriterJob(value: unknown): PendingWechatWriterJob | 
     typeof raw.topic !== 'string' ||
     !raw.topic.trim() ||
     typeof raw.sourcePath !== 'string' ||
-    !raw.sourcePath.trim() ||
     typeof raw.createdAt !== 'number' ||
     !Number.isFinite(raw.createdAt)
   ) return null
@@ -921,9 +925,12 @@ function storedPendingWechatWriterJob(value: unknown): PendingWechatWriterJob | 
     version: 1,
     requestId: raw.requestId,
     topic: raw.topic.trim(),
-    sourcePath: normalizePath(raw.sourcePath.trim()),
+    sourcePath: raw.sourcePath.trim() ? normalizePath(raw.sourcePath.trim()) : '',
     createdAt: raw.createdAt,
     phase: raw.phase === 'saving' ? 'saving' : 'waiting',
+    ...(Array.isArray(raw.relatedPaths) ? { relatedPaths: raw.relatedPaths.filter((path): path is string => typeof path === 'string').slice(0, 10) } : {}),
+    ...(typeof raw.statusId === 'string' ? { statusId: raw.statusId } : {}),
+    ...(typeof raw.remark === 'string' ? { remark: raw.remark } : {}),
   }
 }
 
@@ -2658,10 +2665,11 @@ export default class AiLinziPlugin extends Plugin {
     text: string,
     replaceId?: string,
     run?: LocalSkillRunState,
+    receipt?: ReadReceipt,
   ): string | undefined {
     const view = this.activeChatView()
     if (view) {
-      const id = view.postSkillStatus(text, replaceId, false, run)
+      const id = view.postSkillStatus(text, replaceId, false, run, receipt)
       if (run?.state === 'running') this.activeLocalSkillStatusIds.add(id)
       else if (run) this.activeLocalSkillStatusIds.delete(id)
       return id
@@ -2830,6 +2838,83 @@ export default class AiLinziPlugin extends Plugin {
   /** 云端已对这个账号打开「先翻笔记再写」。 */
   searchFirstCached(): boolean {
     return this.aiReadsFilesCached() && this.capabilitiesCache?.data.features?.chat?.searchFirst?.available === true
+  }
+
+  skillNotesCached(): boolean {
+    return this.capabilitiesCache?.data.features?.chat?.skillNotes?.available === true
+  }
+
+  /** 技能按钮动笔前能不能自己去找笔记；问不到就当没打开，照旧只用当前笔记。 */
+  async skillNotesEnabled(): Promise<boolean> {
+    // 有旧清单就先用旧的、后台再刷新，不让弹窗等网络。
+    if (this.capabilitiesCache) void this.getCapabilities().catch(() => undefined)
+    else if (this.getApiToken()) await this.getCapabilities().catch(() => undefined)
+    return this.skillNotesCached()
+  }
+
+  /**
+   * 技能按钮不能碰的：插件和 Skill 的文件夹、对话里点过 × 的。
+   * 从右键菜单、命令面板、内容看板启动时，也按当前对话的 × 算；启动后又点了 × 的立刻算数。
+   */
+  skillNotesBlocked(isDenied?: (path: string) => boolean): (path: string) => boolean {
+    const origin = this.activeChatView()?.conversationSessionId()
+    // 中途切到别的对话，也按发起它的那个对话算：不在眼前就看存下来的名单。
+    const deniedInOrigin = (path: string) => {
+      if (!origin) return false
+      const view = this.chatViewForSession(origin)
+      if (view) return view.deniesNote(path)
+      const saved = this.savedConversations.find((convo) => normalizePluginSessionId(convo.id) === origin)
+      return saved?.excludedPaths?.some((one) => normalizeScenePath(one) === normalizeScenePath(path)) === true
+    }
+    // 找到以后被移走、改了名的也不发：旧路径上的 × 和文件夹规矩已经对不上了。
+    return (path) => !this.app.vault.getAbstractFileByPath(path) || this.vaultAgent.isProtected(path) || isDenied?.(path) === true || deniedInOrigin(path)
+  }
+
+  /** 技能做到一半切到别的对话、或者重启过：进度还是更新在发起它的那个对话里。 */
+  async updateSkillStatus(text: string, id: string, receipt?: ReadReceipt): Promise<void> {
+    const view = this.activeChatView()
+    if (view?.hasSkillStatus(id)) {
+      view.postSkillStatus(text, id, false, undefined, receipt)
+      return
+    }
+    const saved = (await this.loadConvos()).find((convo) => convo.messages.some((message) => message.id === id))
+    const message = saved?.messages.find((one) => one.id === id)
+    if (!saved || !message) return
+    message.parts = [{ type: 'text', text }]
+    if (receipt) message.readReceipt = receipt
+    await this.saveConvo(saved)
+  }
+
+  /** 找笔记和读笔记都在本机。 */
+  skillNotesDeps(blocked: (path: string) => boolean, progress: (text: string) => void): SkillNotesDeps {
+    return {
+      progress,
+      blocked,
+      ask: (body) => this.api('/api/plugin/v1/skills/gather-notes', { method: 'POST', body }),
+      search: async (query) => {
+        const { results } = await this.vaultSearch.searchForAgent(query, {
+          broad: true, maxSources: 8, maxExcerptChars: SKILL_NOTES_LIMITS.excerpt, maxTotalChars: 8_000, isDenied: blocked,
+        })
+        return results.filter((one) => !blocked(one.path)).map(({ path, excerpt }) => ({ path, excerpt }))
+      },
+      read: async (path, maxChars) => {
+        if (blocked(path)) throw new Error('这份文件不能读')
+        const note = await this.vaultSearch.readPathForRecentBatch(path, { maxChars })
+        return { text: note.text, partial: note.nextOffset !== null || note.sourceTruncated === true }
+      },
+      describe: (path) => {
+        const file = this.app.vault.getAbstractFileByPath(path)
+        const slash = path.lastIndexOf('/')
+        const marks: Record<string, unknown> | undefined = file instanceof TFile ? this.app.metadataCache.getFileCache(file)?.frontmatter : undefined
+        const draft = Boolean(marks?.['来源技能']) && ![marks?.['状态'], marks?.['公众号状态']].some((one) => one === '已发布' || one === '已正式发布')
+        return {
+          ...(draft ? { draft } : {}),
+          title: path.slice(slash + 1).replace(/\.[^.]+$/u, ''),
+          folder: slash > 0 ? path.slice(0, slash) : '',
+          date: file instanceof TFile ? new Date(file.stat.mtime).toLocaleDateString('sv') : '',
+        }
+      },
+    }
   }
 
   /** 发送用：有旧清单就先用旧的、后台再刷新，不为一个开关让用户多等一次网络。 */
@@ -3576,6 +3661,8 @@ class ChatView extends ItemView {
   /** 从对话面板启动、会直接拿当前笔记正文的官方技能；当前篇点过 × 就不启动。 */
   private skillBlockedByExclusion(actionId: string): boolean {
     if (!SKILLS_READING_CURRENT_NOTE.has(actionId)) return false
+    // 公众号写作不一定要用当前笔记：点过 × 的这篇不带进去就行，照样能写。
+    if (actionId === 'wechat-writer' && this.plugin.skillNotesCached()) return false
     const current = this.plugin.rememberCurrentMarkdownFile()?.path
     if (!current || !this.isExcluded(current)) return false
     new Notice(EXCLUDED_CURRENT_NOTE_MESSAGE, 7000)
@@ -4222,6 +4309,14 @@ class ChatView extends ItemView {
     },
     limitNotes: () => this.plugin.aiReadsFilesCached(),
     broadSearch: () => this.broadSearchTurn,
+  }
+
+  deniesNote(path: string): boolean {
+    return this.isExcluded(path)
+  }
+
+  hasSkillStatus(id: string): boolean {
+    return this.messages.some((message) => message.id === id)
   }
 
   private isExcluded(path: string): boolean {
@@ -5343,6 +5438,7 @@ class ChatView extends ItemView {
     replaceId?: string,
     thinking = false,
     localSkillRun?: LocalSkillRunState,
+    receipt?: ReadReceipt,
   ): string {
     const existing = replaceId
       ? this.messages.find((message) => message.id === replaceId && message.localSkillStatus)
@@ -5350,6 +5446,7 @@ class ChatView extends ItemView {
     if (existing) {
       existing.parts = [{ type: 'text', text }]
       existing.localSkillRun = localSkillRun
+      if (receipt) existing.readReceipt = receipt
     } else {
       this.messages.push({
         id: uid(),
@@ -5357,6 +5454,7 @@ class ChatView extends ItemView {
         parts: [{ type: 'text', text }],
         localSkillStatus: true,
         localSkillRun,
+        ...(receipt ? { readReceipt: receipt } : {}),
       })
     }
     void this.persistNow()
@@ -6345,7 +6443,7 @@ class ChatView extends ItemView {
       const recentCurrentNotePath = this.recentCurrentNotePath()
       const allUserContentSourceDenied = isAllUserContentSourceExplicitlyDenied(text)
       const currentNoteSourceDenied =
-        allUserContentSourceDenied || isCurrentNoteSourceExplicitlyDenied(text)
+        allUserContentSourceDenied || isCurrentNoteSourceExplicitlyDenied(text) || (Boolean(localSkill) && refusesCurrentNote(text))
       // “处理当前笔记”按钮锁定的那一篇；用户在同一句里又说不用它时，以说的为准。
       const starterPath = currentNoteSourceDenied ? '' : atSend.starterPath
       const currentNoteReference = starterPath
@@ -6544,6 +6642,8 @@ class ChatView extends ItemView {
           currentNoteReference !== 'none' &&
           !consultationWorkflowTaskTurn &&
           !shouldSearchVaultBeyondCurrentNote(text) &&
+          // 用着 Skill、又点名要别的笔记：交给能找笔记的流程，当前这篇照样带着。
+          !(localSkill && this.plugin.skillNotesCached() && pointsBeyondOpenNote(text, noteContext?.filename)) &&
           (
             !localSkill ||
             (
@@ -6581,6 +6681,10 @@ class ChatView extends ItemView {
         context: undefined
         sources: VaultMessageSource[]
       } = { context: undefined, sources: [] }
+      const answersInChat = Boolean(localSkill) && this.plugin.skillNotesCached() &&
+        localSkillTurnPolicy?.forceOrganize !== true &&
+        (localSkillTurnPolicy?.output ?? localSkill?.output ?? 'chat') === 'chat' &&
+        !asksToSave(`${pendingVaultQuestion?.question.goal ?? ''}\n${text}`)
       const localSkillRequest = localSkill
         ? {
             name: localSkill.name,
@@ -6703,8 +6807,9 @@ class ChatView extends ItemView {
             // ask_user 是文件任务中的暂停点。用户回答后仍属于同一个写入任务，
             // 必须保持 organize 语义；否则原生通道若临时回退，兼容通道会把它
             // 当普通问答，只输出“请确认吗”的文字而没有可点击确认卡。
+            answersInChat,
             intent: (
-              pendingVaultQuestion ||
+              (pendingVaultQuestion && !answersInChat) ||
               localSkillTurnPolicy?.forceOrganize
                 ? 'organize'
                 : 'auto'
@@ -7948,6 +8053,8 @@ class ChatView extends ItemView {
     contextMode?: PluginContextMode
     /** 上一轮原生 ask_user 的本机续接信息；回答作为同一个 Responses 调用继续。 */
     resumeQuestion?: PendingVaultQuestion
+    /** 文字类 Skill 只在聊天里交稿：回答完它的问题直接要成品，不逼它提交保存方案。 */
+    answersInChat?: boolean
     /** 只带标题的手边文件清单；有它就由 AI 自己申请读正文。 */
     scene?: SceneTurn
     /** 记录这一轮真正交给 AI 的内容，回答下面的回执由它生成。 */
@@ -9349,7 +9456,7 @@ class ChatView extends ItemView {
               (
                 // ask_user 只用于正在执行的文件任务。用户刚回答关键问题后，
                 // 不能再次口头问“要不要创建”；必须继续到可确认方案。
-                Boolean(input.resumeQuestion) ||
+                (Boolean(input.resumeQuestion) && !input.answersInChat) ||
                 (
                   this.pendingVaultTask !== null &&
                   this.pendingVaultTask.stage !== 'previewed' &&
@@ -12156,6 +12263,11 @@ class ChatView extends ItemView {
     if (this.skillBlockedByExclusion(suggestion.actionId)) return
     if (suggestion.actionId === 'illustration' && isArticleIllustrationEditIntent(previousUserText)) {
       await runArticleIllustrationEdit(this.plugin, previousUserText)
+      return
+    }
+    if (suggestion.actionId === 'wechat-writer') {
+      // 刚在对话里说过要写什么，弹窗里先填好，不用再说一遍。
+      await runWechatWriter(this.plugin, this.vaultAccess.isDenied, previousUserText.trim())
       return
     }
     const action = SKILL_ACTIONS.find((item) => item.id === suggestion.actionId)

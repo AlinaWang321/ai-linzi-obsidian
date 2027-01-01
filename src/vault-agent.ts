@@ -213,6 +213,11 @@ export class LocalVaultAgent {
       : undefined
   }
 
+  /** 插件自己的、系统的、Skill 的文件夹：技能按钮找笔记时也不碰。 */
+  isProtected(path: string): boolean {
+    return this.protected(path)
+  }
+
   private protected(path: string): boolean {
     return isProtectedVaultPath(path, this.localSkillsRoot())
   }

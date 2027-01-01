@@ -1225,7 +1225,7 @@ assert.match(
 )
 assert.match(
   mainSource,
-  /pendingVaultQuestion \|\|[\s\S]{0,100}localSkillTurnPolicy\?\.forceOrganize[\s\S]{0,80}\? 'organize'/,
+  /\(pendingVaultQuestion && !answersInChat\) \|\|[\s\S]{0,100}localSkillTurnPolicy\?\.forceOrganize[\s\S]{0,80}\? 'organize'/,
   '只有本轮允许落盘的 create-note/create-artifact Skill 才能强制进入确认流程',
 )
 assert.match(studioSource, /addOption\('create-artifact'/)
