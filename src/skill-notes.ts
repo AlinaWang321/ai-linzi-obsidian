@@ -67,8 +67,11 @@ const clauses = (text: string) => plain(text).split(/[,，。;；!！?？\n]/u).
 const NEGATED = /不要|别(?!的|人|处|家)|不用|不必|无需|不想|不许|不准|不需要|不看|不读|不翻|不找|不查|不参考|不引用|勿|禁止/u
 const OPEN_NOTE = '(?:(?:这|本|当前这?|打开的?[这那]?|正在看的?[这那]?)一?(?:篇|份)|(?:当前|打开的|正在看的)(?:笔记|文档|文章|稿子))'
 const POINTS = new RegExp(`(?:用|看|据|参考|结合|按|照|基于|把|将|从|以|就|只|改写|扩写)(?:我)?${OPEN_NOTE}|(?:当前|打开的|正在看的)(?:笔记|文档|文章|稿子)`, 'u')
-// 整个半句就是“（请）根据当前笔记写……”才算说清楚了。“用这份报价”“用这篇文章告别内耗”后面还跟着名字，说的可能是另一篇。
-const SURE = new RegExp(`^(?:请|麻烦|你|帮我|那|就|先|直接|还是|改成|只|可以|我?想|我?要)*(?:根据|依据|按照?|照着?|参考|结合|基于|使?用|拿|以|从|把|将|改写|扩写)(?:我)?${OPEN_NOTE}(?:笔记|文章|文档|稿子|内容)?(?:就行|就好|吧)?(?:$|来?(?:写(?!法|作)|改成|改写|扩写|缩写|润色|整理成|变成|做成)|为主|的(?:意思|内容|思路|观点|想法))`, 'u')
+// 整个半句就是“（请）根据当前笔记……”“用这篇写”才算说清楚了。光说“这篇、这份”的，后面不能再跟别的：
+// “用这份写给家长的公开信”“只拿这份12月报表”说的都是另一份。
+const SURE_VERB = '^(?:请|麻烦|你|帮我|那|就|先|直接|还是|改成|改|只|可以|我?想|我?要)*(?:根据|依据|按照?|照着?|参考|结合|基于|使?用|拿|以|从|把|将|改写|扩写)(?:我)?'
+const SURE_WHOLE = new RegExp(`${SURE_VERB}${OPEN_NOTE}(?:笔记|文档|文章|稿子)?(?:来?(?:写|改|改写|扩写)|(?:改写?|扩写|整理|变|做)成)?(?:一?篇)?(?:公众号)?(?:文章|推文)?(?:就行|就好|就可以|即可|好了|吧|啊|呢|啦)*$`, 'u')
+const SURE_OPEN = new RegExp(`${SURE_VERB}(?:当前|打开的?|正在看的?)[这那]?一?(?:篇|份|个)?(?:笔记|文档|文章|稿子)`, 'u')
 /** 带一点“不要”的意思就算，宁可多认：认多了只是先给标题。 */
 const NO = /[不别没勿无禁免非]|算了|跳过|忽略|除[了外]|以外|撇开|抛开|放着|放一边|搁|[换撤去]掉/u
 // “别用这篇的语气”说的是语气，不算。
@@ -118,11 +121,12 @@ export function limitsToOthers(request: string, openTitle: string): boolean {
 
 /** 用户补充的话接在原话后面；前后说得不一样，以最后说的为准。 */
 export const SUPPLEMENT = '\n\n补充：'
-/** 说得一清二楚就是打开的这篇：有半句整句就是“用这篇写”，别处没有一点“不要、只用”的意思，也没点别的篇名。 */
-function surelyOpenNote(part: string, openTitle: string): boolean {
+/** 说得一清二楚就是打开的这篇：有半句整句就是“用这篇写”，别处没有一点“不要、只用”的意思，也没点别的篇名；补充的话得整句都是。 */
+function surelyOpenNote(part: string, openTitle: string, added: boolean): boolean {
   const all = clauses(part)
-  return !NO.test(plain(part)) && !namesOther(part, openTitle) && all.some((one) => SURE.test(one)) &&
-    all.every((one) => SURE.test(one) || !/[只仅光]/u.test(one))
+  const sure = (one: string) => SURE_WHOLE.test(one) || (!added && SURE_OPEN.test(one))
+  return !NO.test(plain(part)) && !namesOther(part, openTitle) && all.some(sure) &&
+    all.every((one) => sure(one) || (!added && !/[只仅光]/u.test(one)))
 }
 
 /**
@@ -134,9 +138,9 @@ export function openNoteStance(request: string, openTitle = ''): 'use' | 'refuse
   const parts = request.split(SUPPLEMENT)
   for (const [index, part] of [...parts.entries()].reverse()) {
     if (refusesOpenNote(part)) return 'refuse'
-    if (index === parts.length - 1 && surelyOpenNote(part, openTitle)) return 'use'
-    if (pointsAtOpenNote(part)) return undefined
-    if (refusesAllNotes(part)) return 'refuse'
+    if (surelyOpenNote(part, openTitle, index > 0)) return index === parts.length - 1 ? 'use' : undefined
+    // 前面说过不要的，后面没明说“用这篇”就一直算不要，不在这里停。
+    if (refusesAllNotes(part) && !pointsAtOpenNote(part)) return 'refuse'
   }
   return undefined
 }
