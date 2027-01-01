@@ -1089,6 +1089,9 @@ assert.match(
 )
 assert.match(mainSource, /!passageInMessage &&[^]{0,400}scopedLocalSkillInputContext\(text, localSkill\.name\)/)
 assert.match(mainSource, /if \(refusesNamedFile\(question, resolution\.path\)\) return undefined\s*const file = this\.app\.vault\.getAbstractFileByPath\(resolution\.path\)/)
+// 正式版不会带出去的正文，新规则也不能带：经营周报不放开；只是说不用打开的那篇时，不改成按文件名找另一份。
+assert.match(mainSource, /localSkill\.name !== WEEKLY_BUSINESS_DASHBOARD_SKILL_NAME && this\.plugin\.skillNotesCached\(\) && pointsBeyondOpenNote/)
+assert.match(mainSource, /!passageInMessage &&\s*!onlyRefusesOpenNote &&\s*!allUserContentSourceDenied/)
 assert.match(mainSource, /localSkillHasPrimaryInput \|\| skillUpdaterTurn\s*\? undefined\s*:\s*await this\.authorizedContentContext/)
 assert.match(
   mainSource,

@@ -1,4 +1,5 @@
 import { isAllUserContentSourceExplicitlyDenied, isCurrentNoteSourceExplicitlyDenied, refusesCurrentNote } from './current-note-intent'
+import { refusesNamedFile } from './local-skill-core'
 import { deniesNotes } from './vault-agent-core'
 
 /**
@@ -92,6 +93,16 @@ export function mentionsRefusal(request: string): boolean {
   return clauses(request).some((part) => NEGATED.test(part) && /笔记|资料|文件|文档|文章|档案|记录|稿|当前|打开的|[这那本][篇份]/u.test(part))
 }
 
+/**
+ * 话里有“某样东西别看”的意思：搜到的先只给标题，不给片段，由 AI 按他的话挑，挑中了才读正文。
+ * 宁可多认：认多了只是少给几段片段。这里不去猜他不让看的是哪一篇，猜不准。
+ */
+const HOLDS_BACK = /不(?:要|用|必|想|许|准|得|能|可|该|需|希望|看|读|翻|找|查|参考|引用|包括|包含)|别(?!的|人|处|家)|勿|禁|拒|无需|避免|除了|除外|除开|排除|忽略|跳过|保密|机密|私密|私人|隐私|自己[看留]|放着/u
+const KEPT_BACK = /[读翻查《]|看(?!好|重|到|来|起)|打开|参考|引用|结合|带上|传给|发给|发出|给(?:你|AI|ai)|笔记|资料|文件|文档|文章|材料|素材|档案|记录|日记|复盘|稿|当前|[这那][一几]?[篇份本]|\.[a-z]{2,4}/u
+export function holdsSomethingBack(request: string): boolean {
+  return request.normalize('NFKC').split(/[,，。;；!！?？\n]/u).some((part) => HOLDS_BACK.test(part) && KEPT_BACK.test(part))
+}
+
 /** 说了要存、要改文件：和云端 lib/plugin-text-skill.ts 的 textSkillSaves 同一个意思。 */
 export function asksToSave(text: string): boolean {
   return /存(?!在)|写[入进到]|放[进到]|加[进到]|补进|新建|创建|追加|更新|覆盖|导出/u.test(text)
@@ -130,7 +141,9 @@ export async function chooseSkillNotes(
   const { request } = input
   // 说了不要用打开的这篇，就连开头也不发给 AI 判断；像是在拒绝又没认准的，也先只给标题。
   const stance = openNoteStance(request)
-  const current = input.current && stance !== 'refuse' && !deps.blocked(input.current.path) ? input.current : undefined
+  const unwanted = (path: string) => refusesNamedFile(request, path)
+  const titlesOnly = holdsSomethingBack(request)
+  const current = input.current && stance !== 'refuse' && !unwanted(input.current.path) && !deps.blocked(input.current.path) ? input.current : undefined
   const result: SkillNotesResult = { useCurrent: false, notes: [], missing: '', searched: false, failed: false, sawCurrent: false }
   const withheld = Boolean(current) && stance !== 'use' && mentionsRefusal(request)
   const openPath = input.openPath ?? input.current?.path
@@ -165,8 +178,8 @@ export async function chooseSkillNotes(
         for (const list of lists) {
           const hit = list[rank]
           // 打开的那篇单独处理；说了不要用它，也不能从搜索里又冒出来。
-          if (!hit || hit.path === input.current?.path || (stance === 'refuse' && hit.path === openPath) || found.has(hit.path) || found.size >= SKILL_NOTES_LIMITS.candidates) continue
-          found.set(hit.path, hit.excerpt.slice(0, SKILL_NOTES_LIMITS.excerpt))
+          if (!hit || hit.path === input.current?.path || (stance === 'refuse' && hit.path === openPath) || unwanted(hit.path) || found.has(hit.path) || found.size >= SKILL_NOTES_LIMITS.candidates) continue
+          found.set(hit.path, titlesOnly ? '' : hit.excerpt.slice(0, SKILL_NOTES_LIMITS.excerpt))
         }
       }
       const paths = [...found.keys()].filter((path) => !deps.blocked(path))

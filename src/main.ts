@@ -6445,8 +6445,8 @@ class ChatView extends ItemView {
       const singleIllustrationIntent = isSingleArticleIllustrationIntent(text)
       const recentCurrentNotePath = this.recentCurrentNotePath()
       const allUserContentSourceDenied = isAllUserContentSourceExplicitlyDenied(text)
-      const currentNoteSourceDenied =
-        allUserContentSourceDenied || isCurrentNoteSourceExplicitlyDenied(text) || (Boolean(localSkill) && refusesCurrentNote(text))
+      const plainlyDenied = allUserContentSourceDenied || isCurrentNoteSourceExplicitlyDenied(text)
+      const currentNoteSourceDenied = plainlyDenied || (Boolean(localSkill) && refusesCurrentNote(text))
       // “处理当前笔记”按钮锁定的那一篇；用户在同一句里又说不用它时，以说的为准。
       const starterPath = currentNoteSourceDenied ? '' : atSend.starterPath
       const currentNoteReference = starterPath
@@ -6516,6 +6516,11 @@ class ChatView extends ItemView {
         throw new Error(`《${sceneFileTitle(starterPath)}》已经移动、改名或是空白笔记，没有发送。请重新打开它再试。`)
       }
       // 要改的文字可能就贴在这句话里：交给 Skill 看，不拦下来，也不再按文件名去找别的笔记。
+      // 说的就是打开的那篇、只是又说了不用它：不带它就好，别改成按文件名去带另一份。
+      const onlyRefusesOpenNote = currentNoteSourceDenied && !plainlyDenied && (
+        Boolean(atSend.starterPath) || singleIllustrationIntent ||
+        resolveCurrentNoteReference(text, Boolean(recentCurrentNotePath)) !== 'none'
+      )
       const passageInMessage = Boolean(localSkill) && !noteContext && !currentNoteSourceDenied && !singleIllustrationIntent &&
         localSkillTurnPolicy?.output !== 'update-current-note' && mayCarryOwnPassage(text)
       if (currentNoteRequested && !noteContext && !passageInMessage) {
@@ -6532,6 +6537,7 @@ class ChatView extends ItemView {
         localSkillHasPrimaryInput &&
         !noteContext &&
         !passageInMessage &&
+        !onlyRefusesOpenNote &&
         !allUserContentSourceDenied &&
         (
           !currentNoteSourceDenied ||
@@ -6650,7 +6656,8 @@ class ChatView extends ItemView {
           !consultationWorkflowTaskTurn &&
           !shouldSearchVaultBeyondCurrentNote(text) &&
           // 用着 Skill、又点名要别的笔记：交给能找笔记的流程，当前这篇照样带着。
-          !(localSkill && this.plugin.skillNotesCached() && pointsBeyondOpenNote(text, noteContext?.filename)) &&
+          // 经营周报一进那条流程就会自动带上近七天的笔记，不放开。
+          !(localSkill && localSkill.name !== WEEKLY_BUSINESS_DASHBOARD_SKILL_NAME && this.plugin.skillNotesCached() && pointsBeyondOpenNote(text, noteContext?.filename)) &&
           (
             !localSkill ||
             (

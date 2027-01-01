@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { build } from 'esbuild'
 const out = await build({ entryPoints: [new URL('../src/skill-notes.ts', import.meta.url).pathname], bundle: true, write: false, format: 'esm', platform: 'node', external: ['obsidian'] })
-const { chooseSkillNotes, mentionsRefusal, pointsAtOpenNote, openNoteStance, pointsBeyondOpenNote, refusesAllNotes, skillNotesQuestion } = await import(`data:text/javascript;base64,${Buffer.from(out.outputFiles[0].text).toString('base64')}`)
+const { chooseSkillNotes, holdsSomethingBack, mentionsRefusal, pointsAtOpenNote, openNoteStance, pointsBeyondOpenNote, refusesAllNotes, skillNotesQuestion } = await import(`data:text/javascript;base64,${Buffer.from(out.outputFiles[0].text).toString('base64')}`)
 
 const vault = { '定价/陪跑为什么涨价.md': '我把陪跑从 9800 涨到 12800', '客户/何姐.md': '何姐想转行', '长/长文.md': '长'.repeat(50_000), '坏/打不开.md': null }
 const current = { path: '日记/今天.md', title: '今天', text: '今天下雨' }
@@ -139,6 +139,22 @@ for (const request of ['写涨价，打开的那个文档不需要', '写涨价�
   const { result } = await run('不要用这篇，参考涨价复盘写', [{ queries: ['涨价'] }, { use: ['n1'] }], { current: { ...current, text: '字'.repeat(196_000) }, maxTotal: 195_000 })
   assert.equal(result.notes.length, 1)
 }
+// 点名说了不看的：连标题都不给；话里有“某样东西别看”的意思，别的也只给标题，挑中了才读正文
+{
+  vault['日记/涨价日记.md'] = '涨价这件事我很怕'
+  const { result, asked } = await run('参考涨价复盘，别看《涨价日记》', [{ queries: ['涨价'] }, { use: ['n1'] }])
+  assert.deepEqual(asked[1].candidates.map((one) => [one.title, one.excerpt]), [['陪跑为什么涨价', '']])
+  assert.equal(result.notes[0].text, vault['定价/陪跑为什么涨价.md'])
+  for (const request of ['参考我的涨价复盘，日记就不要带上了', '写涨价，《涨价日记》是我的私人内容', '写涨价，日记除外', '写涨价，除了日记别的都能用']) {
+    const one = await run(request, [{ queries: ['涨价'] }, {}]); assert.ok(one.asked[1].candidates.every((item) => item.excerpt === ''), request)
+  }
+  const open = await run('写涨价，别看涨价日记', [{}], { current: { path: '日记/涨价日记.md', title: '涨价日记', text: '涨价这件事我很怕' } })
+  assert.ok(!('current' in open.asked[0]), '打开的就是他说不要看的那篇')
+  const only = await run('除了陪跑为什么涨价都别看，写涨价', [{ queries: ['涨价'] }, { use: ['n1'] }])
+  assert.equal(only.result.notes[0]?.path, '定价/陪跑为什么涨价.md', '只许看这一篇，不能反过来拦掉它')
+  delete vault['日记/涨价日记.md']
+}
+for (const text of ['写一篇为什么我不做训练营了', '结合我以前写过的内容，写一篇为什么别海投', '写得不要太官方，参考我的复盘', '别人都说要涨价，结合我的复盘写', '我不看好海投，参考我的口播写']) assert.ok(!holdsSomethingBack(text), text)
 // 点过 × 的：不发片段；半路才点的，已经读到的也拿掉
 {
   const price = '定价/陪跑为什么涨价.md'

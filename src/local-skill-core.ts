@@ -242,7 +242,7 @@ export function refusesNamedFile(question: string, path: string): boolean {
   const stem = withoutExtension(path.split('/').pop() ?? '').normalize('NFKC').toLocaleLowerCase()
   const parts = stem ? said.split(stem) : []
   return parts.length > 1 && parts.length < 20 && parts.slice(1).every((after, index) =>
-    REFUSED_BEFORE.test(parts[index].slice(-60)) || REFUSED_AFTER.test(after.slice(0, 30)))
+    REFUSED_BEFORE.test(parts[index].slice(-60)) || (!/除(?:了|开|去)?[^,。;!?\n]{0,12}$/u.test(parts[index]) && REFUSED_AFTER.test(after.slice(0, 30))))
 }
 
 export function localSkillQuestionNamesInputFile(question: string): boolean {
