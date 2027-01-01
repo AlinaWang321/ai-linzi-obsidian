@@ -18,7 +18,7 @@ const PASTED_PASSAGE =
 
 /** “这段”说的是用户自己贴在这句话里的文字。文字要先去掉空白、转成半角标点。 */
 function meansPastedPassage(normalized: string): boolean {
-  return !THIS_NOTE.test(normalized) && PASTED_PASSAGE.test(normalized)
+  return !THIS_NOTE.test(normalized) && !normalized.includes('打开') && PASTED_PASSAGE.test(normalized)
 }
 
 const CURRENT_NOTE_ACTION =
@@ -143,7 +143,7 @@ export function isExplicitCurrentNoteIntent(text: string): boolean {
     isCurrentNoteSourceExplicitlyDenied(normalized)
   ) return false
   if (!THIS_NOTE.test(normalized) && !normalized.includes('这段')) return false
-  return !meansPastedPassage(normalized) && CURRENT_NOTE_ACTION.test(normalized)
+  return CURRENT_NOTE_ACTION.test(normalized)
 }
 
 /**
@@ -174,8 +174,8 @@ export function shouldUseCurrentNote(text: string, continuingCurrentNoteTask = f
     isAllUserContentSourceExplicitlyDenied(normalized) ||
     isCurrentNoteSourceExplicitlyDenied(normalized)
   ) return false
+  if (!continuingCurrentNoteTask && meansPastedPassage(normalized)) return false
   if (isExplicitCurrentNoteIntent(normalized)) return true
-  if (meansPastedPassage(normalized)) return false
   return continuingCurrentNoteTask && CONTINUING_CURRENT_NOTE.test(normalized)
 }
 
@@ -194,11 +194,12 @@ export function resolveCurrentNoteReference(
     isAllUserContentSourceExplicitlyDenied(normalized) ||
     isCurrentNoteSourceExplicitlyDenied(normalized)
   ) return 'none'
+  // 已经锁定一篇时照旧跟着那一篇：“继续改这段：「……」”不能丢掉它，去读此刻打开的别的笔记。
+  if (!hasLockedContext && meansPastedPassage(normalized)) return 'none'
   if (isExplicitCurrentNoteIntent(normalized)) {
     if (ACTIVE_CURRENT_NOTE_REFERENCE.test(normalized)) return 'active'
     return hasLockedContext ? 'locked' : 'active'
   }
-  if (meansPastedPassage(normalized)) return 'none'
   if (hasLockedContext && (
     CONTINUING_CURRENT_NOTE.test(normalized) ||
     CURRENT_NOTE_RECOVERY.test(normalized)

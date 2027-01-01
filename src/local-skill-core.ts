@@ -666,7 +666,7 @@ export function matchLocalSkillInvocation(
 ): LocalSkillMatch {
   const context = invocationContext(message)
   const calls = context.explicit || context.slash ? [] : chainedCalls(message)
-  const named = skills.filter((skill) => isNamedByChain(calls, skill))
+  const named = calls.length > 0 ? skills.filter((skill) => isNamedByChain(calls, skill)) : []
   if (named.length > 0) skills = named
   else if (!context.explicit && !context.slash) {
     if (!options.allowAutomatic) return { kind: 'none' }
