@@ -94,7 +94,14 @@ export function refusesAllNotes(request: string): boolean {
 
 /** 话里提到不看、不用笔记，又没认准是哪一种：先不把正文发出去，只让 AI 按他的话判断。 */
 export function mentionsRefusal(request: string): boolean {
-  return clauses(request).some((part) => NEGATED.test(part) && /笔记|资料|文件|文档|文章|档案|记录|稿|当前|打开的|[这那本][篇份]/u.test(part))
+  return clauses(request).some((part) => NEGATED.test(part) && /笔记|资料|文件|文档|文章|档案|记录|稿|当前|打开的|[这那本][篇份]|别的|其[他它]/u.test(part))
+}
+
+/** 点了另一篇的名字，或者说了只用什么：打开的这篇多半不在里面，先只给标题，AI 按他的话选中了才发正文。 */
+export function limitsToOthers(request: string, openTitle: string): boolean {
+  const name = (text: string) => plain(text).replace(/\.md$/iu, '').toLocaleLowerCase()
+  return [...request.matchAll(/《([^《》]{1,80})》/gu)].some((hit) => name(hit[1]) !== name(openTitle)) ||
+    clauses(request).some((part) => /(?:只|仅|光)(?:能|许|准|要|需|可以)?(?:用|看|读|参考|根据|结合|按|照|从|拿)/u.test(part))
 }
 
 /** 用户补充的话接在原话后面；前后说得不一样，以最后说的为准。 */
@@ -127,7 +134,7 @@ export async function chooseSkillNotes(
   const result: SkillNotesResult = { useCurrent: false, notes: [], missing: '', searched: false, failed: false, sawCurrent: false }
   // 以前超过这个字数的笔记写不了公众号、不会发出去；现在也先只给标题。
   const tooLong = (current?.text.length ?? 0) > SKILL_NOTES_LIMITS.longest
-  const withheld = Boolean(current) && (tooLong || (stance !== 'use' && mentionsRefusal(request)))
+  const withheld = Boolean(current) && (tooLong || (stance !== 'use' && (mentionsRefusal(request) || limitsToOthers(request, current!.title))))
   const openPath = input.openPath ?? input.current?.path
   // 说了不要看，就一篇都不找，打开的那篇也不发出去，除非他说的就是这一篇。
   if (refusesAllNotes(request.split(SUPPLEMENT).at(-1) ?? request)) return { ...result, useCurrent: Boolean(current) && stance === 'use' }

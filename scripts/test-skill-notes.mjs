@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { build } from 'esbuild'
 const out = await build({ entryPoints: [new URL('../src/skill-notes.ts', import.meta.url).pathname], bundle: true, write: false, format: 'esm', platform: 'node', external: ['obsidian'] })
-const { chooseSkillNotes, mentionsRefusal, pointsAtOpenNote, openNoteStance, refusesAllNotes, skillNotesQuestion } = await import(`data:text/javascript;base64,${Buffer.from(out.outputFiles[0].text).toString('base64')}`)
+const { chooseSkillNotes, limitsToOthers, mentionsRefusal, pointsAtOpenNote, openNoteStance, refusesAllNotes, skillNotesQuestion } = await import(`data:text/javascript;base64,${Buffer.from(out.outputFiles[0].text).toString('base64')}`)
 
 const vault = { '定价/陪跑为什么涨价.md': '我把陪跑从 9800 涨到 12800', '客户/何姐.md': '何姐想转行', '长/长文.md': '长'.repeat(50_000), '坏/打不开.md': null }
 const current = { path: '日记/今天.md', title: '今天', text: '今天下雨' }
@@ -185,4 +185,15 @@ for (const text of ['这篇文章写给新手看', '不要看当前笔记', '别
   const actions = readFileSync(new URL('../src/actions.ts', import.meta.url), 'utf8')
   assert.match(actions, /if \(asked\.length > LIMITS\.WECHAT_TOPIC_MAX\) \{[\s\S]{0,240}?return\s*\}[\s\S]{0,120}?await pickSkillNotes/, '要求太长先停下，打开的笔记还没发出去')
 }
+// 点了另一篇、说了只用什么、别的不要看：打开的那篇先只给标题（Codex 2027-01-01：开着日记说“只用《报价》，不要看别的”，日记开头还是发了）
+for (const said of ['只用《报价》，不要看别的', '只用《报价》这篇写', '结合《报价》写一篇，别的都别看', '只参考《报价》写一篇', '结合《陪跑为什么涨价》写一篇', '只用我写的这几句', '其他的不用看']) {
+  const { asked } = await run(said, [{}])
+  assert.ok(!JSON.stringify(asked).includes(current.text), said)
+  if (asked.length) assert.ok(asked[0].current === undefined || asked[0].current.withheld === true, said)
+}
+// 点的就是打开的这篇、或者没提别的，照旧给开头，AI 才判断得了材料够不够
+for (const said of ['写写下雨这件事', '结合《今天》写一篇', '只用打开的这篇写', '根据这篇写']) assert.ok(JSON.stringify((await run(said, [{}])).asked).includes(current.text), said)
+assert.equal((await run('结合《陪跑为什么涨价》和今天这篇写', [{ useCurrent: true }])).result.useCurrent, true, '只给了标题也能选中')
+assert.equal(limitsToOthers(`只${'看'.repeat(30_000)}《${'报'.repeat(30_000)}`, '今天'), true)
+
 console.log('✓ 技能按钮找笔记：先听用户的，再看材料够不够，找不到就问')
