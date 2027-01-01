@@ -80,7 +80,7 @@ export function pointsAtOpenNote(request: string): boolean {
 }
 
 /** 这半句是在点名要某些笔记。“根据常识写”“结合我说的写”不算。 */
-const asksForNotes = (part: string) => !NEGATED.test(part) && (/《[^》]+》/u.test(part) ||
+const asksForNotes = (part: string) => !NEGATED.test(part) && (/《[^《》]{1,80}》/u.test(part) ||
   /(?:结合|参考|根据|基于|引用|用|看看|找找|翻翻|按)[^,，]{0,16}(?:笔记|复盘|记录|文章|资料|档案|文档|逐字稿|[那几][篇份]|以前|之前|过去|(?:写|讲|说)过)/u.test(part))
 
 /** 整句都是不要看笔记。“不要看客户笔记，结合复盘写”只是不要其中一部分，“不要看当前笔记”只是不要这一篇。 */

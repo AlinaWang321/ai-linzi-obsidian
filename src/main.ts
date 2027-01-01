@@ -746,6 +746,8 @@ interface WireMessage {
   readReceipt?: ReadReceipt
   /** 调用技能的进度状态条（锁定/生成中/完成/失败）；只存本机历史，不发给主对话 API。 */
   localSkillStatus?: boolean
+  /** 「公众号写作」「选题雷达」按钮的进度条：只给人看，凡是往前数几条、取上一条回复的地方都当它不存在。 */
+  buttonProgress?: boolean
   /** 可恢复的本机技能执行状态；重载后用于把孤儿“生成中”收口为明确失败。 */
   localSkillRun?: LocalSkillRunState
   /** 只保留用户本轮上传的图片名称；图片数据不写本机或云端历史。 */
@@ -2667,11 +2669,10 @@ export default class AiLinziPlugin extends Plugin {
     text: string,
     replaceId?: string,
     run?: LocalSkillRunState,
-    receipt?: ReadReceipt,
   ): string | undefined {
     const view = this.activeChatView()
     if (view) {
-      const id = view.postSkillStatus(text, replaceId, false, run, receipt)
+      const id = view.postSkillStatus(text, replaceId, false, run)
       if (run?.state === 'running') this.activeLocalSkillStatusIds.add(id)
       else if (run) this.activeLocalSkillStatusIds.delete(id)
       return id
@@ -2840,6 +2841,14 @@ export default class AiLinziPlugin extends Plugin {
   /** 云端已对这个账号打开「先翻笔记再写」。 */
   searchFirstCached(): boolean {
     return this.aiReadsFilesCached() && this.capabilitiesCache?.data.features?.chat?.searchFirst?.available === true
+  }
+
+  /** 「公众号写作」「选题雷达」按钮的进度条；之后用 updateSkillStatus 更新。面板没开就弹提示。 */
+  reportButtonProgress(text: string, receipt?: ReadReceipt): string | undefined {
+    const view = this.activeChatView()
+    if (view) return view.postSkillStatus(text, undefined, false, undefined, receipt, true)
+    new Notice(text, 8000)
+    return undefined
   }
 
   skillNotesCached(): boolean {
@@ -3906,7 +3915,7 @@ class ChatView extends ItemView {
   }
 
   async addArticleIllustrationEditOffer(notePath: string, summary: string): Promise<void> {
-    const previous = this.messages.at(-1)?.articleIllustrationEditOffer
+    const previous = this.messages.filter((message) => !message.buttonProgress).at(-1)?.articleIllustrationEditOffer
     if (previous?.notePath === notePath && previous.summary === summary) return
     this.messages.push({
       id: uid(),
@@ -4338,6 +4347,11 @@ class ChatView extends ItemView {
     this.refreshAuthorizedContentUi()
   }
 
+  /** 还在用的这段对话，不含按钮的进度条。要往前数几条、取上一条回复、看聊过哪篇，都用它，不直接数 this.messages。 */
+  private talk(): WireMessage[] {
+    return this.messages.slice(this.historyCutIndex()).filter((message) => !message.buttonProgress)
+  }
+
   /** 从第几条消息开始可以交给 AI。 */
   private historyCutIndex(): number {
     if (!this.historyCutAfterId) return 0
@@ -4371,7 +4385,7 @@ class ChatView extends ItemView {
   /** 断开旧对话后还没有正常回答过：这一轮不带跨对话记忆，免得刚断开的内容绕回来。 */
   private isFirstTurnAfterCut(): boolean {
     return Boolean(this.historyCutAfterId) &&
-      !this.messages.slice(this.historyCutIndex()).some((message) =>
+      !this.talk().some((message) =>
         message.role === 'assistant' && message.readReceipt && !message.readReceipt.hidden)
   }
 
@@ -4443,7 +4457,7 @@ class ChatView extends ItemView {
       .map((file) => file.name.normalize('NFC')).filter((other) => other !== name && other.endsWith(name))
     const sameTitle = [this.starterNotePath, this.plugin.rememberCurrentMarkdownFile()?.path, this.previousNotePath(), ...this.authorizedContentPaths]
       .filter((path): path is string => Boolean(path) && normalizeScenePath(path as string) !== key && sceneFileTitle(path as string) === sceneFileTitle(key))
-    return this.messages.slice(this.historyCutIndex()).some((message) => {
+    return this.talk().some((message) => {
       if (message.parts.some((part) => mentionsSceneFile(part.text, key, { longerNames, sameTitle }))) return true
       // 技能会读自己文件夹里的参考文件，这些读取不在回执里。
       if ([message.localSkillPath, message.skillUpdatePendingPath, message.skillUpdateOffer?.prepared.entryPath]
@@ -4469,7 +4483,7 @@ class ChatView extends ItemView {
   }
 
   private pathsReadInConversation(): string[] {
-    return this.messages.slice(this.historyCutIndex()).flatMap((message) =>
+    return this.talk().flatMap((message) =>
       (message.readReceipt?.hidden ? [] : message.readReceipt?.items ?? [])
         .filter((item) => item.path && (item.kind === 'read' || item.kind === 'inline'))
         .map((item) => normalizeScenePath(item.path as string)))
@@ -4627,7 +4641,7 @@ class ChatView extends ItemView {
 
   /** 最近一次查资料的那一轮；只看了搜索片段、没打开全文也算。用户点 × 之前的不算。 */
   private lastSourcedTurn(): LastSourcedTurn | undefined {
-    const recent = this.messages.slice(Math.max(this.historyCutIndex(), this.messages.length - 6))
+    const recent = this.talk().slice(-6)
     for (const message of recent.reverse()) {
       const sources = sourcesBehindAnswer(message.vaultSources ?? [], message.parts.map((part) => part.text).join(''))
       if (sources.length > 0) return { openNotePath: message.openNotePath, sources }
@@ -4637,7 +4651,7 @@ class ChatView extends ItemView {
 
   /** 材料标签和清单里的“上一篇”：刚才聊过、现在没打开的那篇。最多往前看 20 条。 */
   private previousNotePath(): string | undefined {
-    const recent = this.messages.slice(Math.max(this.historyCutIndex(), this.messages.length - 20))
+    const recent = this.talk().slice(-20)
     const path = previousNotePath(
       recent.map((message) => ({ sources: message.vaultSources })),
       this.plugin.rememberCurrentMarkdownFile()?.path,
@@ -4646,9 +4660,8 @@ class ChatView extends ItemView {
   }
 
   private recentCurrentNotePath(): string | undefined {
-    const cut = this.historyCutIndex()
-    for (let index = this.messages.length - 1; index >= Math.max(cut, this.messages.length - 6); index--) {
-      const sources = this.messages[index].vaultSources ?? []
+    for (const message of this.talk().slice(-6).reverse()) {
+      const sources = message.vaultSources ?? []
       const path = selectLockedConversationSource(sources)
       if (!path) continue
       // 最近读的是附件：还选着时本来就在清单里，清除以后不该再回来；也不能退回更早聊的那一位。
@@ -5442,6 +5455,7 @@ class ChatView extends ItemView {
     thinking = false,
     localSkillRun?: LocalSkillRunState,
     receipt?: ReadReceipt,
+    buttonProgress = false,
   ): string {
     const existing = replaceId
       ? this.messages.find((message) => message.id === replaceId && message.localSkillStatus)
@@ -5458,6 +5472,7 @@ class ChatView extends ItemView {
         localSkillStatus: true,
         localSkillRun,
         ...(receipt ? { readReceipt: receipt } : {}),
+        ...(buttonProgress ? { buttonProgress } : {}),
       })
     }
     void this.persistNow()
@@ -5718,9 +5733,8 @@ class ChatView extends ItemView {
   async attachConsultationBriefDraft(draft: CustomerConsultationBriefDraft): Promise<void> {
     // 优先绑到刚才那条技能状态，避免为了保存隐藏源稿额外制造一条用户可见消息。
     // 没有状态消息（例如旧入口）时绑到最近一条 AI 回复，仍只留在本机历史。
-    const target = [...this.messages].reverse().find(
-      (message) => message.role === 'assistant' && message.localSkillStatus,
-    ) ?? [...this.messages].reverse().find((message) => message.role === 'assistant')
+    const replies = this.messages.filter((message) => message.role === 'assistant' && !message.buttonProgress).reverse()
+    const target = replies.find((message) => message.localSkillStatus) ?? replies[0]
     if (!target) return
     for (const message of this.messages) delete message.consultationBriefDraft
     target.consultationBriefDraft = draft
@@ -5791,8 +5805,7 @@ class ChatView extends ItemView {
   }
 
   private recentPendingSkillCreatorDraft(): { name: string; messageId: string } | undefined {
-    for (let index = this.messages.length - 1; index >= Math.max(this.historyCutIndex(), this.messages.length - 20); index--) {
-      const message = this.messages[index]
+    for (const message of this.talk().slice(-20).reverse()) {
       if (message.role !== 'assistant' || message.localSkillStatus) continue
       const raw = message.parts.map((part) => part.text).join('')
       const extraction = extractCreateLocalSkillBlocks(raw)
@@ -5815,8 +5828,7 @@ class ChatView extends ItemView {
 
   /** 取得上一条可直接写入 Markdown 的 AI 正文；所有本机协议块都先剥离。 */
   private lastAssistantContentForReplace(): string | undefined {
-    for (let index = this.messages.length - 2; index >= this.historyCutIndex(); index--) {
-      const message = this.messages[index]
+    for (const message of this.talk().slice(0, -1).reverse()) {
       if (message.role !== 'assistant' || message.imageResult || message.aiImageResult) continue
       const raw = message.parts.map((part) => part.text).join('')
       const vault = extractVaultOrganizePlan(raw)
@@ -7056,7 +7068,7 @@ class ChatView extends ItemView {
           source instanceof TFile ? source : undefined,
           turnAbort.signal,
         )
-        const latest = this.messages.at(-1)
+        const latest = this.messages.filter((message) => !message.buttonProgress).at(-1)
         if (usedPath && latest?.role === 'assistant' && !latest.consultationWorkflowSourcePath) {
           latest.consultationWorkflowSourcePath = usedPath
           await this.persistNow()
@@ -7600,7 +7612,7 @@ class ChatView extends ItemView {
 
   /** 把最新一条 AI 回复(通常是成稿)落盘为笔记 */
   private async saveLastReplyAsNote() {
-    const lastAi = [...this.messages].reverse().find((m) => m.role === 'assistant')
+    const lastAi = [...this.messages].reverse().find((m) => m.role === 'assistant' && !m.buttonProgress)
     if (!lastAi) {
       new Notice('还没有可保存的 AI 回复')
       return

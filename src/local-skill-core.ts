@@ -231,7 +231,11 @@ export type LocalSkillScopedInputResolution =
 
 const NOT_READ = '(?:不要|(?<![特分个级类区识告])别|不用|不必|无需|不需要|不许|不准|不允许|不可以?|不能|不得|不该|不想让你|不希望你|禁止|严禁|勿)(?:再|去)?(?:读取?|查?看|翻|打开|参考|引用|使用|用|带上|发给|传给)(?!错|漏|成)'
 const REFUSED_BEFORE = new RegExp(`${NOT_READ}(?:我|你|的|那|这|[篇份个]|文件|笔记|[《「『"“\\s])*(?:[^\\s,，。;；!！?？]*/)?$`, 'u')
-const REFUSED_AFTER = new RegExp(`^(?:\\.[a-z]{2,4})?[》」』"”\\s]*(?:这[篇份个])?(?:你|AI|ai|也|都|就|先|请|可|千万)*${NOT_READ}`, 'u')
+// 说完就停才算不要这一份；“草稿.md 不要用原来的标题”“不要用草稿.md 的标题”说的是标题，那份照样要处理。
+const NAME_END = '(?:\\.[a-z]{2,4})?[》」』"”]*(?:这|那)?[篇份个]?(?:文件|笔记|文档)?'
+const STOPS = '(?:$|[,，。;；!！?？、…\\n)）])'
+const REFUSED_WHOLE = new RegExp(`^${NAME_END}(?:${STOPS}|(?:了|啊|吧|哦|\\s)*(?:${STOPS}|只|直接|和|跟|与|或|也|以及|就))`, 'u')
+const REFUSED_AFTER = new RegExp(`^${NAME_END}\\s?(?:你|ai|也|都|就|先|请|可|千万)*${NOT_READ}(?:给|到)?\\s?(?:你|他|它|ai|模型|云端|别人)?(?:了|啊|吧|哦|看|\\s)*${STOPS}`, 'u')
 
 /**
  * 按文件名找到输入以后再核一遍：“不要读日记.md”“日记.md 也不要读”里的那一份不能发出去。
@@ -242,7 +246,7 @@ export function refusesNamedFile(question: string, path: string): boolean {
   const stem = withoutExtension(path.split('/').pop() ?? '').normalize('NFKC').toLocaleLowerCase()
   const parts = stem ? said.split(stem) : []
   return parts.length > 1 && parts.length < 20 && parts.slice(1).every((after, index) =>
-    REFUSED_BEFORE.test(parts[index].slice(-60)) || (!/除(?:了|开|去)?[^,。;!?\n]{0,12}$/u.test(parts[index]) && REFUSED_AFTER.test(after.slice(0, 30))))
+    (REFUSED_BEFORE.test(parts[index].slice(-60)) && REFUSED_WHOLE.test(after.slice(0, 30))) || (!/除(?:了|开|去)?[^,。;!?\n]{0,12}$/u.test(parts[index]) && REFUSED_AFTER.test(after.slice(0, 30))))
 }
 
 export function localSkillQuestionNamesInputFile(question: string): boolean {

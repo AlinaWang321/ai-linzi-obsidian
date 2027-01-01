@@ -531,7 +531,7 @@ export async function runTopicRadar(plugin: AiLinziPlugin, isExcluded?: (path: s
     })
     new Notice('✅ 选题已生成并落盘')
     if (picked?.statusId) void plugin.updateSkillStatus(`✅ 选题雷达 · 选题写好了。${picked.remark}`, picked.statusId, picked.receipt)
-    else if (notesOn && note && !picked) plugin.reportSkillStatus('✅ 选题雷达 · 选题写好了。', undefined, undefined, { items: [readItem(note)] })
+    else if (notesOn && note && !picked) plugin.reportButtonProgress('✅ 选题雷达 · 选题写好了。', { items: [readItem(note)] })
   } catch (e) {
     if (picked?.statusId) void plugin.updateSkillStatus(`❌ 选题雷达 · ${friendlyErrorMessage(e instanceof Error ? e.message : String(e))}`, picked.statusId)
     new Notice(`❌ 选题雷达:${e instanceof Error ? e.message : String(e)}`, 8000)
@@ -589,7 +589,7 @@ async function pickSkillNotes(plugin: AiLinziPlugin, options: {
 }): Promise<PickedSkillNotes | null> {
   const { skill, label, current = null, given = null } = options
   const material = current ? stripFrontmatter(current.text).trim() : ''
-  const statusId = plugin.reportSkillStatus(`⚙️ ${label} · 正在看这次要用哪些笔记…`)
+  const statusId = plugin.reportButtonProgress(`⚙️ ${label} · 正在看这次要用哪些笔记…`)
   // 面板没开就不一步步弹提示，写完再说。
   const show = (text: string, receipt?: ReadReceipt) => { if (statusId) void plugin.updateSkillStatus(text, statusId, receipt) }
   const deps = plugin.skillNotesDeps(options.blocked, (text) => show(`⚙️ ${label} · ${text}`))

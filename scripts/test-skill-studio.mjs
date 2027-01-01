@@ -387,6 +387,15 @@ for (const [text, path, refused] of [
   ['不要看漏 日记.md 的结尾', '日记.md', false],
   ['处理 日记.md，别的笔记不要读', '日记.md', false],
   ['不要读日记.md 的评论，只处理 日记.md 的正文', '日记.md', false],
+  ['不要读《日记》这篇', '日记.md', true],
+  ['日记.md 别发给 AI', '日记.md', true],
+  ['先处理别的，不要读日记.md只总结新稿.md', '日记.md', true],
+  // 说的是标题、语气，那份照样要处理：误当成不要整篇，下一轮“继续改这篇”会跟到别的笔记上（2027-01-01）。
+  ['用润色助手处理草稿.md 不要用原来的标题', '草稿.md', false],
+  ['用润色助手处理《草稿》，不要用《草稿》的标题', '草稿.md', false],
+  ['用润色助手改写，不要用草稿.md 原来的标题', '草稿.md', false],
+  ['草稿.md 不要用书面语', '草稿.md', false],
+  ['草稿.md 别用“赋能”这种词', '草稿.md', false],
 ]) assert.equal(localSkillCore.refusesNamedFile(text, path), refused, text)
 {
   const startedAt = Date.now()
@@ -1090,6 +1099,14 @@ assert.match(
   /vaultAccess: true,/,
 )
 assert.match(mainSource, /!passageInMessage &&[^]{0,400}scopedLocalSkillInputContext\(text, localSkill\.name\)/)
+// 两个按钮的进度条只给人看：往前数几条、取上一条回复、看聊过哪篇，都不能数到它。
+// 数到了，「继续改这篇」会丢掉锁定的稿子，「用刚才的回复覆盖」会写进一句「选题写好了」（2027-01-01）。
+assert.match(mainSource, /private talk\(\): WireMessage\[\] \{\s*return this\.messages\.slice\(this\.historyCutIndex\(\)\)\.filter\(\(message\) => !message\.buttonProgress\)/)
+assert.match(mainSource, /private recentCurrentNotePath\(\)[^]{0,80}?for \(const message of this\.talk\(\)\.slice\(-6\)\.reverse\(\)\)/)
+assert.match(mainSource, /private lastAssistantContentForReplace\(\)[^]{0,80}?for \(const message of this\.talk\(\)\.slice\(0, -1\)\.reverse\(\)\)/)
+assert.match(mainSource, /private isFirstTurnAfterCut\(\)[^]{0,120}?!this\.talk\(\)\.some/)
+assert.doesNotMatch(mainSource, /this\.messages\.length - (?:[3-9]|\d\d)/, '往前数几条要用 talk()，不能直接数 this.messages')
+assert.match(mainSource, /view\.postSkillStatus\(text, undefined, false, undefined, receipt, true\)/)
 assert.match(mainSource, /if \(refusesNamedFile\(question, resolution\.path\)\) return undefined\s*const file = this\.app\.vault\.getAbstractFileByPath\(resolution\.path\)/)
 // 正式版不会带出去的正文，新规则也不能带：经营周报不放开；只是说不用打开的那篇时，不改成按文件名找另一份。
 assert.match(mainSource, /!\(flexibleSkill && this\.plugin\.skillNotesCached\(\) && pointsBeyondOpenNote/)
