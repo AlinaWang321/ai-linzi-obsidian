@@ -652,16 +652,19 @@ export async function runWechatWriter(
   isExcluded?: (path: string) => boolean,
   said = '',
 ) {
-  // 点下去就锁定打开的那篇；等开关的这一下切到别的笔记，也不会换成别的。
+  // 点下去就定下打开的是哪篇、当时写着什么：等开关、开着弹窗时切到别的笔记，或者这篇同步成新内容，都不带。
   const opened = plugin.rememberCurrentMarkdownFile()
   const blocked = plugin.skillNotesBlocked(isExcluded)
-  if (await plugin.skillNotesEnabled()) return writeWechatWithNotes(plugin, opened, blocked, said)
+  const text = opened ? (await plugin.app.vault.cachedRead(opened)).trim() : ''
+  if (await plugin.skillNotesEnabled()) return writeWechatWithNotes(plugin, opened && text ? { file: opened, text } : null, blocked, said)
   if (opened && isExcluded?.(opened.path)) {
     new Notice(EXCLUDED_CURRENT_NOTE_MESSAGE, 7000)
     return
   }
-  const note = await readNoteSnapshot(plugin, opened)
-  if (!note) return
+  if (!opened || !text) {
+    new Notice(opened ? `启动技能时锁定的笔记是空的：${opened.path}` : '请先打开一篇笔记再运行技能')
+    return
+  }
   const input = await new PromptModal(plugin.app, '公众号写作 · 当前笔记作素材', '开始写作', [
     {
       key: 'topic',
@@ -674,22 +677,20 @@ export async function runWechatWriter(
   if (wechatWriterBusy(plugin)) return
   await submitWechatArticle(plugin, {
     topic: input.topic.trim(),
-    material: stripFrontmatter(note.text),
-    sourcePath: note.file.path,
+    material: stripFrontmatter(text),
+    sourcePath: opened.path,
   })
 }
 
 /** 用户说想写什么，再决定用哪几篇笔记；没打开笔记也能写。 */
-async function writeWechatWithNotes(plugin: AiLinziPlugin, opened: TFile | null, blocked: (path: string) => boolean, said = '') {
-  const file = opened && !blocked(opened.path) ? opened : null
-  // 点下去就定下打开那篇的内容，和 0.7.133 一样：弹窗开着时同步进来的新内容不带。
-  const text = file ? (await plugin.app.vault.cachedRead(file)).trim() : ''
+async function writeWechatWithNotes(plugin: AiLinziPlugin, opened: { file: TFile; text: string } | null, blocked: (path: string) => boolean, said = '') {
+  const current = opened && !blocked(opened.file.path) ? opened : null
   const input = await new PromptModal(plugin.app, '公众号写作', '开始写作', [
     {
       key: 'topic',
       label: '想写什么？',
       desc: '想法、观点、经历都写进来，写得越多越像你。\n想参考以前的笔记，说一下是哪方面；只用这里写的，加一句「不要看我的笔记」。' +
-        (file ? `\n现在打开的《${file.basename}》，和这次要写的有关才会用。` : ''),
+        (current ? `\n现在打开的《${current.file.basename}》，和这次要写的有关才会用。` : ''),
       initial: said,
       multiline: true,
       required: true,
@@ -698,7 +699,7 @@ async function writeWechatWithNotes(plugin: AiLinziPlugin, opened: TFile | null,
   if (!input || wechatWriterBusy(plugin)) return
   preparingWechatArticle.add(plugin)
   try {
-    await pickNotesThenWrite(plugin, input.topic.trim(), file && text ? { file, text } : null, blocked)
+    await pickNotesThenWrite(plugin, input.topic.trim(), current, blocked)
   } finally {
     preparingWechatArticle.delete(plugin)
   }

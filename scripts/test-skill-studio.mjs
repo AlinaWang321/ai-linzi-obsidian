@@ -1106,7 +1106,7 @@ assert.match(mainSource, /private recentCurrentNotePath\(\)[^]{0,80}?for \(const
 assert.match(mainSource, /private lastAssistantContentForReplace\(\)[^]{0,80}?for \(const message of this\.talk\(\)\.slice\(0, -1\)\.reverse\(\)\)/)
 assert.match(mainSource, /private isFirstTurnAfterCut\(\)[^]{0,120}?!this\.talk\(\)\.some/)
 assert.doesNotMatch(mainSource, /this\.messages\.length - (?:[3-9]|\d\d)/, '往前数几条要用 talk()，不能直接数 this.messages')
-assert.match(await (await import('node:fs/promises')).readFile('src/actions.ts', 'utf8'), /const text = file \? \(await plugin\.app\.vault\.cachedRead\(file\)\)\.trim\(\) : ''\s*const input = await new PromptModal\(plugin\.app, '公众号写作'/, '打开那篇的内容在弹窗之前就定下')
+assert.match(await (await import('node:fs/promises')).readFile('src/actions.ts', 'utf8'), /const text = opened \? \(await plugin\.app\.vault\.cachedRead\(opened\)\)\.trim\(\) : ''\s*if \(await plugin\.skillNotesEnabled\(\)\)/, '打开那篇的内容在等开关、开弹窗之前就定下')
 assert.match(mainSource, /view\.postSkillStatus\(text, undefined, false, undefined, receipt, true\)/)
 // 对话里带哪一份、锁定哪一份和 0.7.133 一样：2027-01-01 试过四种放宽，Codex 每轮都能找到让“继续改这篇”改错笔记的说法，全部撤回。
 // 要放宽，先把“锁定的是哪一篇”和“这一轮带不带正文”分成两件事存。
