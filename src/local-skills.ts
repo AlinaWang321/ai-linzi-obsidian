@@ -60,7 +60,7 @@ export interface ActiveLocalSkillContext {
 
 export type ResolvedLocalSkillMatch =
   | Exclude<LocalSkillMatch, { kind: 'matched' }>
-  | { kind: 'matched'; skill: ResolvedLocalSkill; automatic?: boolean }
+  | { kind: 'matched'; skill: ResolvedLocalSkill; automatic?: boolean; chained?: boolean }
 
 function parseFrontmatter(text: string): Record<string, unknown> {
   const match = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(text.replace(/^\uFEFF/, ''))
@@ -211,7 +211,7 @@ export class LocalSkillRegistry {
 
   async resolve(
     message: string,
-    options: { allowAutomatic?: boolean } = {},
+    options: { allowAutomatic?: boolean; allowChained?: boolean } = {},
   ): Promise<ResolvedLocalSkillMatch> {
     const records = await this.refresh()
     const match = matchLocalSkillInvocation(
@@ -227,6 +227,7 @@ export class LocalSkillRegistry {
     return {
       kind: 'matched',
       automatic: match.automatic,
+      chained: match.chained,
       skill,
     }
   }

@@ -1080,7 +1080,7 @@ assert.match(mainSource, /!exitPendingSkillCreator && pendingSkillCreatorIntervi
 assert.doesNotMatch(mainSource, /hasPendingSkillCreatorInterview[\s\S]{0,600}continue[\s\S]{0,200}skillCreatorPending === true[\s\S]{0,100}continue/)
 assert.match(
   mainSource,
-  /let localSkillMatch = skillCreatorTurn \|\| skillUpdaterTurn \|\| consultationWorkflowTaskTurn\s*\? \{ kind: 'none' as const \}[\s\S]{0,180}explicitInstalledLocalSkill[\s\S]{0,120}explicitLocalSkillMatch[\s\S]{0,120}this\.localSkills\.resolve/,
+  /let localSkillMatch = skillCreatorTurn \|\| skillUpdaterTurn \|\| consultationWorkflowTaskTurn\s*\? \{ kind: 'none' as const \}[\s\S]{0,180}explicitInstalledLocalSkill[\s\S]{0,120}explicitLocalSkillMatch[\s\S]{0,120}this\.resolveSpokenSkill\(text, atSend\.attachmentPaths\.length === 0 && imageAttachments\.length === 0 && !atSend\.starterPath\)/,
 )
 assert.match(mainSource, /localSkillForbidsVaultExpansion\(localSkill\.fullContent\)/)
 assert.match(
@@ -1089,6 +1089,10 @@ assert.match(
 )
 assert.match(mainSource, /!passageInMessage &&[^]{0,400}scopedLocalSkillInputContext\(text, localSkill\.name\)/)
 assert.match(mainSource, /if \(refusesNamedFile\(question, resolution\.path\)\) return undefined\s*const file = this\.app\.vault\.getAbstractFileByPath\(resolution\.path\)/)
+// “先……再用某技能”只在插件自己不会因此带上正文时才认；只有这一处可以放行。
+assert.match(mainSource, /const allowChained = nothingAttached && resolveCurrentNoteReference\(text, Boolean\(this\.recentCurrentNotePath\(\)\)\) === 'none'/)
+assert.match(mainSource, /match\.chained && \(match\.skill\.output === 'update-current-note' \|\| this\.skillTakesOneNote\(match\.skill\)\)\s*\? this\.localSkills\.resolve\(text, \{ allowAutomatic: true \}\)/)
+assert.equal(mainSource.match(/allowChained/g).length, 2)
 assert.match(mainSource, /localSkillHasPrimaryInput \|\| skillUpdaterTurn\s*\? undefined\s*:\s*await this\.authorizedContentContext/)
 assert.match(
   mainSource,
@@ -1188,7 +1192,7 @@ assert.match(
 )
 assert.match(
   mainSource,
-  /explicitInstalledLocalSkill\s*\? explicitLocalSkillMatch\s*: await this\.localSkills\.resolve\(text, \{ allowAutomatic: true \}\)/,
+  /explicitInstalledLocalSkill\s*\? explicitLocalSkillMatch\s*: await this\.resolveSpokenSkill\(text,/,
   '已在本机解析到的 Skill 运行意图必须复用同一匹配结果',
 )
 assert.match(studioSource, /addOption\('update', '更新已经安装的 Skill'\)/)

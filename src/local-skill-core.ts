@@ -93,7 +93,7 @@ export type LocalSkillMatch =
   | { kind: 'none' }
   | { kind: 'missing' }
   | { kind: 'ambiguous'; skills: LocalSkillDescriptor[] }
-  | { kind: 'matched'; skill: LocalSkillDescriptor; automatic?: boolean }
+  | { kind: 'matched'; skill: LocalSkillDescriptor; automatic?: boolean; chained?: boolean }
 
 function normalizePath(value: string): string {
   return value.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')
@@ -655,9 +655,9 @@ function localSkillAliases(skill: LocalSkillDescriptor): Array<{ alias: string; 
 const CHAINED_CALL = /^(?:先|再|然后|接着|最后|直接)(?:使用|用|调用|运行|执行|启用|按照|按)(?:一下|我的|这个|那个)?/u
 
 /** 话里有不要读、不要看某样东西的意思。宁可多认：认多了只是和不认“先……再用……”时一样。 */
-const NO = '(?:不(?!错|过|少|久|同)|别(?!的|人|处|家)|勿|无需|禁止|避免|除了|除外|排除|忽略|跳过|保密|私密|隐私|放着)'
+const NO = '(?:不(?!错|过|少|久|同)|别(?!的|人|处|家)|勿|禁|拒|无需|避免|除了|除外|排除|忽略|跳过|保密|机密|私密|私人|隐私|仅供|自己看|放着)'
 const CLAUSE = '[^,。;!?\\n]{0,60}'
-const MATERIAL = '(?:读|看|翻|找|查|打开|参考|引用|结合|使用|带上|发|碰|动|笔记|资料|文件|文档|文章|材料|素材|档案|记录|日记|稿|当前|开着|[这那][一几]?[篇份个]|《|》|\\.[a-z]{2,4})'
+const MATERIAL = '(?:读|看|翻|找|查|打开|参考|引用|结合|使用|带上|传|发|给|碰|动|笔记|资料|文件|文档|文章|材料|素材|档案|记录|日记|稿|当前|开着|[这那][一几]?[篇份个]|《|》|\\.[a-z]{2,4})'
 const REFUSES_READING = new RegExp(`${NO}${CLAUSE}${MATERIAL}|${MATERIAL}${CLAUSE}${NO}`, 'iu')
 
 /**
@@ -685,10 +685,10 @@ function isNamedByChain(calls: string[], skill: LocalSkillDescriptor): boolean {
 export function matchLocalSkillInvocation(
   message: string,
   skills: LocalSkillDescriptor[],
-  options: { allowAutomatic?: boolean } = {},
+  options: { allowAutomatic?: boolean; allowChained?: boolean } = {},
 ): LocalSkillMatch {
   const context = invocationContext(message)
-  const calls = context.explicit || context.slash ? [] : chainedCalls(message)
+  const calls = !options.allowChained || context.explicit || context.slash ? [] : chainedCalls(message)
   const named = calls.length > 0 ? skills.filter((skill) => isNamedByChain(calls, skill)) : []
   if (named.length > 0) skills = named
   else if (!context.explicit && !context.slash) {
@@ -737,7 +737,7 @@ export function matchLocalSkillInvocation(
   const topScore = candidates[0].score
   const top = candidates.filter((candidate) => candidate.score === topScore)
   if (top.length > 1) return { kind: 'ambiguous', skills: top.map((item) => item.skill) }
-  return { kind: 'matched', skill: top[0].skill, automatic: false }
+  return { kind: 'matched', skill: top[0].skill, automatic: false, ...(named.length > 0 ? { chained: true } : {}) }
 }
 
 const LOCAL_SKILL_UPDATE_ACTION_PATTERN =
