@@ -174,6 +174,8 @@ for (const request of ['写涨价，打开的那个文档不需要', '写涨价�
 assert.ok(!pointsBeyondOpenNote('把当前笔记《今天》写成公众号', '今天.md'), '点名的就是打开的这篇')
 for (const text of ['用当前笔记和《定价复盘》写一篇文章', '用当前笔记和我的定价复盘写', '根据当前笔记，结合《定价复盘》写一篇', '用这篇，参考我以前那几篇写', '把这篇改一下，结合我之前写的文章', '照着我讲过的那套写']) assert.ok(pointsBeyondOpenNote(text), text)
 for (const text of ['根据当前笔记写一篇', '参考这篇的语气写', '写三条朋友圈', '按照三段式写']) assert.ok(!pointsBeyondOpenNote(text), text)
+for (const text of ['继续写，别看《日记》', '根据当前笔记写，不要参考《日记》', '《日记》没授权你看', '用这篇写，避开《日记》', '根据当前笔记写，别参考我以前那几篇文章']) assert.ok(!pointsBeyondOpenNote(text), text)
+assert.ok(pointsBeyondOpenNote('根据当前笔记，参考《定价复盘》写，别看《日记》'), '一份要、一份不要')
 for (const text of ['写涨价，不要看我的笔记', '参考下面这段写，别翻我的笔记', '根据我说的写，不用看笔记']) assert.ok(refusesAllNotes(text), text)
 for (const text of ['不要看客户笔记，结合我的复盘写', '写涨价', '参考《谈薪话术》，别的笔记不要看']) assert.ok(!refusesAllNotes(text), text)
 for (const text of ['就用这篇，别用别的', '用这篇', '别用太正式的语气改这篇，就用这篇写',  '把这篇写成公众号', '根据当前笔记写', '用打开的那篇写', '用正在看的笔记写']) assert.ok(pointsAtOpenNote(text), text)

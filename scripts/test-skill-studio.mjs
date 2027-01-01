@@ -1110,6 +1110,7 @@ assert.match(mainSource, /view\.postSkillStatus\(text, undefined, false, undefin
 // 对话里带哪一份、锁定哪一份和 0.7.133 一样；“不要读日记.md”只在两个按钮里拦（少带一次，下一轮“继续改这篇”就会改错笔记）。
 assert.doesNotMatch(mainSource, /refusesNamedFile/)
 // 开着笔记又点名别的：只在聊天里交稿时才去找；要存文件的和 0.7.133 一样。
+assert.match(mainSource, /\(Boolean\(pendingVaultQuestion\) \|\| !this\.pendingVaultTask\) &&/, '还留着没确认的存文件任务时，不按聊天交稿处理')
 assert.match(mainSource, /!\(answersInChat && pointsBeyondOpenNote\(text, noteContext\?\.filename\)\) &&/)
 // 正式版不会带出去的正文，新规则也不能带：经营周报不放开；只是说不用打开的那篇时，不改成按文件名找另一份。
 assert.match(mainSource, /nothingAttached: this\.authorizedContentPaths\.length === 0 && this\.uploadedSpreadsheetAttachments\.length === 0 &&\s*!this\.longDocumentPath && imageAttachments\.length === 0/)

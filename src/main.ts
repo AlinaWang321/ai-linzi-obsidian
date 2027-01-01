@@ -6535,7 +6535,9 @@ class ChatView extends ItemView {
       const answersInChat = Boolean(flexibleSkill) && this.plugin.skillNotesCached() &&
         localSkillTurnPolicy?.forceOrganize !== true &&
         (localSkillTurnPolicy?.output ?? localSkill?.output ?? 'chat') === 'chat' &&
-        !asksToSave(`${pendingVaultQuestion?.question.goal ?? ''}\n${text}`)
+        // 上一轮还留着没确认的任务（“继续写，别看《日记》”这句里没再提要存）：照旧按原来的任务走。
+        (Boolean(pendingVaultQuestion) || !this.pendingVaultTask) &&
+        !asksToSave(`${pendingVaultQuestion?.question.goal ?? ''}\n${this.pendingVaultTask?.goal ?? ''}\n${text}`)
       // 一篇都没打开、也没带附件，0.7.133 会在这里报“请先点开笔记”；要改的文字就贴在话里时，改成交给 Skill 看这句话本身。
       // 只管这一种：别的时候带哪一篇、锁定哪一篇都和 0.7.133 一样，少带一次，下一轮“继续改这篇”就会改到别的笔记上。
       const passageInMessage = currentNoteRequested && !noteContext && answersInChat && atSend.nothingAttached &&

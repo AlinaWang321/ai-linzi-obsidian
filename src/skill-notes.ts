@@ -111,12 +111,23 @@ export function openNoteStance(request: string): 'use' | 'refuse' | undefined {
   return undefined
 }
 
-/** 除了打开的那篇，还点名要别的：“根据当前笔记，结合《定价复盘》写”。多认了也不要紧，当前这篇照样带着。 */
+const NAMES_OTHER_NOTES = /(?:当前|打开的|这[篇份])[^,，。;；!?！？]{0,6}(?:和|跟|与|加上)[^,，。;；!?！？]{0,12}(?:笔记|复盘|记录|文章|资料|逐字稿|[那几][篇份])|(?:结合|参考|对照|加上|连同|根据|按照?|照着|套用)[^,，。;；!?！？]{0,16}(?:(?:以前|之前|过去|别的|其他|另外|那几|几)[^,，。;；!?！？]{0,8}(?:篇|份|笔记|文章|记录|复盘|资料)|(?:写|讲|说|做)过的)/u
+const KEEPS_AWAY = /没|未|避开|跳过|略过|忽略|除/u
+
+/**
+ * 除了打开的那篇，还点名要别的：“根据当前笔记，结合《定价复盘》写”。多认了也不要紧，当前这篇照样带着。
+ * “继续写，别看《日记》”是不要，不算。
+ */
 export function pointsBeyondOpenNote(request: string, openTitle = ''): boolean {
-  const named = [...request.matchAll(/《([^》\n]{1,80})》/gu)].map((one) => one[1].trim())
-  if (named.some((title) => title !== openTitle.replace(/\.[^.]+$/u, ''))) return true
-  return /(?:当前|打开的|这[篇份])[^,，。;；!?！？]{0,6}(?:和|跟|与|加上)[^,，。;；!?！？]{0,12}(?:笔记|复盘|记录|文章|资料|逐字稿|[那几][篇份])|(?:结合|参考|对照|加上|连同|根据|按照?|照着|套用)[^,，。;；!?！？]{0,16}(?:(?:以前|之前|过去|别的|其他|另外|那几|几)[^,，。;；!?！？]{0,8}(?:篇|份|笔记|文章|记录|复盘|资料)|(?:写|讲|说|做)过的)/u
-    .test(request.normalize('NFKC').replace(/\s+/gu, ''))
+  const wants = (part: string) => !NEGATED.test(part) && !KEEPS_AWAY.test(part)
+  const said = request.normalize('NFKC')
+  const open = openTitle.replace(/\.[^.]+$/u, '')
+  for (const one of said.matchAll(/《([^《》\n]{1,80})》/gu)) {
+    const before = said.slice(Math.max(0, one.index - 40), one.index).split(/[,。;!?\n]/u).pop() ?? ''
+    const after = said.slice(one.index + one[0].length).slice(0, 20).split(/[,。;!?\n]/u)[0]
+    if (one[1].trim() !== open && wants(before.replace(/《[^《》\n]{1,80}》/gu, '') + after)) return true
+  }
+  return clauses(request).some((part) => wants(part) && NAMES_OTHER_NOTES.test(part))
 }
 
 function decision(value: unknown): SkillNoteDecision {
