@@ -66,7 +66,11 @@ const plain = (text: string) => text.normalize('NFKC').replace(/[^\S\n]+/gu, '')
 const clauses = (text: string) => plain(text).split(/[,，。;；!！?？\n]/u).filter(Boolean)
 const NEGATED = /不要|别(?!的|人|处|家)|不用|不必|无需|不想|不许|不准|不需要|不看|不读|不翻|不找|不查|不参考|不引用|勿|禁止/u
 const OPEN_NOTE = '(?:(?:这|本|当前这?|打开的?[这那]?|正在看的?[这那]?)一?(?:篇|份)|(?:当前|打开的|正在看的)(?:笔记|文档|文章|稿子))'
-const POINTS = new RegExp(`(?:用|看|据|参考|结合|按|照|基于|把|将|从|以|就|只|改写|扩写)(?:我)?${OPEN_NOTE}|(?:当前|打开的|正在看的)(?:笔记|文档|文章|稿子)`, 'u')
+const LEAD = '(?:用|看|据|参考|结合|按|照|基于|把|将|从|以|就|只|改写|扩写)(?:我)?'
+const POINTS = new RegExp(`${LEAD}${OPEN_NOTE}|(?:当前|打开的|正在看的)(?:笔记|文档|文章|稿子)`, 'u')
+// “用这份报价”“用这篇文章告别内耗”后面还跟着名字，说的可能是另一篇，不算说清楚了。
+const SURE = new RegExp(`${LEAD}${OPEN_NOTE}(?:笔记|文章|文档|稿子|内容)?(?=$|[^\\p{L}]|[来写改扩缩润整变发讲成做当作为的里中就吧啊呢])|(?:当前|打开的|正在看的)(?:笔记|文档|文章|稿子)`, 'u')
+const SKIPS = /算了|跳过|忽略|除了|除外|以外|撇开|抛开|放一边/u
 // “别用这篇的语气”说的是语气，不算。
 const REFUSES = new RegExp(`(?:不要|别|不用|不必|无需|不想|不许|不准|不需要|不|勿|禁止)(?:再|去)?(?:用|使用|看|查看|读|读取|管|参考|结合|根据|引用|打开|翻)(?:到|上)?${OPEN_NOTE}(?!的|里|中)`, 'u')
 
@@ -97,7 +101,7 @@ export function refusesAllNotes(request: string): boolean {
 
 /** 话里提到不看、不用笔记，又没认准是哪一种：先不把正文发出去，只让 AI 按他的话判断。 */
 export function mentionsRefusal(request: string): boolean {
-  return clauses(request).some((part) => NEGATED.test(part) && /笔记|资料|文件|文档|文章|档案|记录|稿|当前|打开的|[这那本][篇份]/u.test(part))
+  return clauses(request).some((part) => (NEGATED.test(part) || SKIPS.test(part)) && /笔记|资料|文件|文档|文章|档案|记录|稿|当前|打开的|[这那本][篇份]/u.test(part))
 }
 
 /** 说了只用什么，或者别的不要看。 */
@@ -114,25 +118,39 @@ export function limitsToOthers(request: string, openTitle: string): boolean {
 
 /** 用户补充的话接在原话后面；前后说得不一样，以最后说的为准。 */
 export const SUPPLEMENT = '\n\n补充：'
+/** 说得一清二楚就是打开的这篇：没点别的篇名，也没有一句像在说它不要看。“别的都不看”“不要太长”不影响。 */
+function surelyOpenNote(part: string, openTitle: string): boolean {
+  const all = clauses(part)
+  const negative = (one: string) => NEGATED.test(one) || SKIPS.test(one)
+  const onlyOthers = (one: string) => /别的|其[他它余]|剩下/u.test(one) && !new RegExp(OPEN_NOTE, 'u').test(one)
+  return !namesOther(part, openTitle) &&
+    all.some((one) => !negative(one) && !/包括|连同?|以及/u.test(one) && SURE.test(one)) &&
+    !all.some((one) => (negative(one) && /[看读用翻找管]|参考|引用|结合|笔记|算了/u.test(one) && !onlyOthers(one)) || (/包括|连同?|以及/u.test(one) && POINTS.test(one)))
+}
+
 /**
- * 认定就是要用打开的这篇（'use'），正文会先给 AI 看、最后一定用上，所以宁可少认：
- * “这份《报价》”“只用这篇，别的不看”里的“这”说不准是谁，就不认定，只给标题，由 AI 按原话选，选中了照样用得上。
+ * 认定就是要用打开的这篇（'use'），正文会先给 AI 看、最后一定用上，所以只认一清二楚的说法，而且得是他最后说的。
+ * 其余的都不认定：话里有“不要、只用、别的篇名”的先只给标题，由 AI 按原话选，选中了照样用得上。
+ * 以前是列“不算”的说法，用户换一种说法就漏（2027-01-01 连着补了四次）。
  */
 export function openNoteStance(request: string, openTitle = ''): 'use' | 'refuse' | undefined {
   const parts = request.split(SUPPLEMENT)
   for (const [index, part] of [...parts.entries()].reverse()) {
     if (refusesOpenNote(part)) return 'refuse'
-    const only = saysOnly(part)
-    if (pointsAtOpenNote(part)) {
-      const other = namesOther(part, openTitle)
-      const clear = /当前|打开|正在看/u.test(part) ? !(other && only) && !/(?:包括|连同?|以及)[^,，]{0,4}(?:当前|打开|正在看)/u.test(part) : !other && !(index > 0 && only)
-      return clear ? 'use' : undefined
-    }
+    if (pointsAtOpenNote(part)) return index === parts.length - 1 && surelyOpenNote(part, openTitle) ? 'use' : undefined
     if (refusesAllNotes(part)) return 'refuse'
-    // 补充时改口“只用《报价》”，前一句的“根据当前笔记”就不算数了。
-    if (only) return undefined
   }
   return undefined
+}
+
+/** 打开的这篇先只给标题：他的话像在说不要它、只要别的，补充时改了口，或者提到了它却没说清是要用它。 */
+function openNoteInDoubt(request: string, openTitle: string): boolean {
+  const added = plain(request.split(SUPPLEMENT).slice(1).join('\n'))
+  // “日记不用”“除了日记都行”：直接叫它的名字说不要。
+  const names = titleKey(openTitle).split(/[^\p{L}]+/u).filter((one) => one.length > 1)
+  const byName = clauses(request).some((part) => (NEGATED.test(part) || SKIPS.test(part) || /不算|不发/u.test(part)) && names.some((one) => part.toLocaleLowerCase().includes(one)))
+  return byName || mentionsRefusal(request) || limitsToOthers(request, openTitle) || /打开|开着|正在看|当前(?:这|那|笔记|文)/u.test(plain(request)) ||
+    NEGATED.test(added) || SKIPS.test(added) || /[这本]一?[个篇份]/u.test(added) || (Boolean(added) && titleKey(added).includes(titleKey(openTitle)))
 }
 
 function decision(value: unknown): SkillNoteDecision {
@@ -154,10 +172,12 @@ export async function chooseSkillNotes(
   const result: SkillNotesResult = { useCurrent: false, notes: [], missing: '', searched: false, failed: false, sawCurrent: false }
   // 以前超过这个字数的笔记写不了公众号、不会发出去；现在也先只给标题。
   const tooLong = (current?.text.length ?? 0) > SKILL_NOTES_LIMITS.longest
-  const withheld = Boolean(current) && (tooLong || (stance !== 'use' && (mentionsRefusal(request) || limitsToOthers(request, current!.title))))
+  const withheld = Boolean(current) && (tooLong || (stance !== 'use' && openNoteInDoubt(request, current!.title)))
   const openPath = input.openPath ?? input.current?.path
   // 说了不要看，就一篇都不找，打开的那篇也不发出去，除非他说的就是这一篇。
-  if (refusesAllNotes(request.split(SUPPLEMENT).at(-1) ?? request)) return { ...result, useCurrent: Boolean(current) && stance === 'use' }
+  // “用这份报价写，别的笔记不要看”没说清是不是打开的这篇，照样让 AI 按原话找那一份。
+  const last = request.split(SUPPLEMENT).at(-1) ?? request
+  if (refusesAllNotes(last) && (stance !== undefined || !pointsAtOpenNote(last))) return { ...result, useCurrent: Boolean(current) && stance === 'use' }
 
   const base = {
     skill: input.skill,

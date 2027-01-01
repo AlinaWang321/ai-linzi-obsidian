@@ -196,13 +196,15 @@ for (const said of ['写写下雨这件事', '结合《今天》写一篇', '只
 // 补充时改口：以最后说的为准；只是多加一篇的，原来那篇照用
 for (const said of ['根据当前笔记和《采访》写一篇\n\n补充：那就只用《报价》，其他都不要看', '用这篇，结合《背景资料》\n\n补充：改成只用《年度复盘》，别的不要看',
   '根据当前笔记和《采访》写一篇\n\n补充：那就只用这份《报价》，其他都不要看', '根据当前笔记写\n\n补充：只用这篇《报价》', '根据当前笔记写\n\n补充：只用这份报价', '只用这份《报价》写', '用《报价》这篇写',
-  '请结合《采访》写一篇公众号文章\n\n补充：改用这篇文章《告别内耗》，其余笔记都不要看', '只用《报价》，其他都不要看，包括当前笔记', '写涨价，其他笔记都不要看，包括打开的这篇']) {
+  '请结合《采访》写一篇公众号文章\n\n补充：改用这篇文章《告别内耗》，其余笔记都不要看', '只用《报价》，其他都不要看，包括当前笔记', '写涨价，其他笔记都不要看，包括打开的这篇',
+  '请结合《采访》写一篇公众号文章\n\n补充：那就用这份《报价》吧，打开的这篇别看了', '根据当前笔记写\n\n补充：那就用这份报价吧，这篇别看了', '根据当前笔记写\n\n补充：用报价那份，打开的算了',
+  '根据当前笔记写\n\n补充：改用这篇文章告别内耗，其余笔记都不要看', '用这份报价写，别的笔记不要看', '根据当前笔记写\n\n补充：除了打开的这篇，别的都能用', '写涨价，我打开的那个不算', '用报价那份写，今天那篇不用', '根据当前笔记写\n\n补充：换成报价单，我打开的那个不算']) {
   const { asked, result } = await run(said, [{}])
   assert.ok(!JSON.stringify(asked).includes(current.text) && !result.useCurrent, said)
 }
-assert.equal((await run('根据当前笔记写一篇\n\n补充：再结合《陪跑为什么涨价》', [{}])).result.useCurrent, true)
+assert.equal((await run('根据当前笔记写一篇\n\n补充：再结合《陪跑为什么涨价》', [{ useCurrent: true }])).result.useCurrent, true)
 assert.equal((await run('用这篇《今天》写', [{}])).result.useCurrent, true, '点的就是打开的这篇')
-assert.equal((await run('只用这篇写', [{}])).result.useCurrent, true)
+for (const said of ['只用这篇写', '根据当前笔记写，不要太长', '把这篇改成公众号，别的不用管', '不要看当前笔记\n\n补充：用这篇', '结合《采访》写\n\n补充：用这篇，别的不看了']) assert.equal((await run(said, [{}])).result.useCurrent, true, said)
 assert.equal((await run('只用当前笔记写，别的不要看', [{}])).result.useCurrent, true)
 assert.equal((await run('用这篇，结合《陪跑为什么涨价》写', [{ useCurrent: true }])).result.useCurrent, true, '没认定也能由 AI 按原话选上')
 assert.equal((await run('结合《采访》写\n\n补充：那就只用打开的这篇', [{}])).result.useCurrent, true)
