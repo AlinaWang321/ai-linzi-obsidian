@@ -229,6 +229,16 @@ export type LocalSkillScopedInputResolution =
   | { status: 'ambiguous'; paths: string[] }
   | { status: 'missing' }
 
+/**
+ * “不要读日记.md”里的文件名不是点名要用它：找输入文件之前先去掉这半句。
+ * “不要读取当前笔记只读取 a.md”后半句留着；“特别参考 a.md”“不要看漏”不是不让读。
+ */
+const REFUSED_FILE = /(?:不要|(?<![特分个级类区识告])别|不用|不必|无需|不许|不准|禁止|勿)(?:再|去)?(?:读取?|查?看|翻|打开|参考|引用)(?!错|漏|成)(?:(?!(?:只|仅)(?:读|看|用|处理|参考)|而是)[^,，。;；!！?？\n]){0,200}/gu
+
+export function withoutRefusedFiles(question: string): string {
+  return question.replace(REFUSED_FILE, '')
+}
+
 export function localSkillQuestionNamesInputFile(question: string): boolean {
   const normalized = question.normalize('NFKC').replace(/[\\／]+/g, '/').replace(/\/{2,}/g, '/')
   if (normalized.length > 800) return false

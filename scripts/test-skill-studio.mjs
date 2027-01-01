@@ -374,6 +374,14 @@ assert.equal(
 )
 assert.equal(localSkillCore.localSkillQuestionNamesInputFile('处理 Raw//销售逐字稿/沈立冬的咨询逐字稿'), true)
 assert.equal(localSkillCore.localSkillQuestionNamesInputFile(`处理下面粘贴的正文：${'正文'.repeat(500)}`), false)
+// “不要读某某”里的文件名不是点名要用它，不能拿去当输入发出去。
+for (const [text, left] of [
+  ['用润色技能润色一下，不要读日记.md', '用润色技能润色一下，'],
+  ['别再参考 旧稿.md 和 草稿.md，处理 新稿.md', '，处理 新稿.md'],
+  ['不要读取当前笔记只读取 Output/课堂演示/文章.md', '只读取 Output/课堂演示/文章.md'],
+  ['特别参考 新稿.md', '特别参考 新稿.md'],
+  ['不要看漏 新稿.md 的结尾', '不要看漏 新稿.md 的结尾'],
+]) assert.equal(localSkillCore.withoutRefusedFiles(text), left, text)
 assert.equal(
   localSkillCore.localSkillQuestionNamesConcreteInputFile('不要读取任何业务文件，只读取 Skill/create-project'),
   false,
@@ -1068,7 +1076,7 @@ assert.match(
   mainSource,
   /vaultAccess: true,/,
 )
-assert.match(mainSource, /scopedLocalSkillInputContext\(text, localSkill\.name\)/)
+assert.match(mainSource, /!passageInMessage &&[^]{0,400}scopedLocalSkillInputContext\(withoutRefusedFiles\(text\), localSkill\.name\)/)
 assert.match(mainSource, /localSkillHasPrimaryInput \|\| skillUpdaterTurn\s*\? undefined\s*:\s*await this\.authorizedContentContext/)
 assert.match(
   mainSource,
@@ -1220,7 +1228,7 @@ assert.match(
 )
 assert.match(
   runSendTurnSource,
-  /if \(currentNoteRequested && !noteContext\) \{[^}]{0,300}localSkillTurnPolicy\?\.output !== 'update-current-note' && mayCarryOwnPassage\(text\)\s*if \(!passageInMessage\) throw new Error\('没有读取到目标笔记/,
+  /localSkillTurnPolicy\?\.output !== 'update-current-note' && mayCarryOwnPassage\(text\)\s*if \(currentNoteRequested && !noteContext && !passageInMessage\) \{\s*throw new Error\('没有读取到目标笔记/,
   '只有本轮真正要求当前笔记时，才能触发 Markdown 标签页门禁',
 )
 assert.match(

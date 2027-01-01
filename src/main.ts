@@ -355,6 +355,7 @@ import {
   isLocalSkillListIntent,
   localSkillForbidsVaultExpansion,
   localSkillQuestionNamesConcreteInputFile,
+  withoutRefusedFiles,
   localSkillQuestionNamesInputFile,
   resolveLocalSkillScopedInput,
   localSkillMenuTitle,
@@ -6513,11 +6514,11 @@ class ChatView extends ItemView {
       if (starterPath && currentNoteRequested && !noteContext) {
         throw new Error(`《${sceneFileTitle(starterPath)}》已经移动、改名或是空白笔记，没有发送。请重新打开它再试。`)
       }
-      if (currentNoteRequested && !noteContext) {
-        // 要改的文字可能就贴在这句话里：交给 Skill 看，不拦下来。
-        const passageInMessage = Boolean(localSkill) && !singleIllustrationIntent &&
-          localSkillTurnPolicy?.output !== 'update-current-note' && mayCarryOwnPassage(text)
-        if (!passageInMessage) throw new Error('没有读取到目标笔记。请先点开要处理的笔记，再重新发送这条要求。')
+      // 要改的文字可能就贴在这句话里：交给 Skill 看，不拦下来，也不再按文件名去找别的笔记。
+      const passageInMessage = Boolean(localSkill) && !noteContext && !currentNoteSourceDenied && !singleIllustrationIntent &&
+        localSkillTurnPolicy?.output !== 'update-current-note' && mayCarryOwnPassage(text)
+      if (currentNoteRequested && !noteContext && !passageInMessage) {
+        throw new Error('没有读取到目标笔记。请先点开要处理的笔记，再重新发送这条要求。')
       }
       if (localSkillTurnPolicy?.output === 'update-current-note' && !noteContext) {
         throw new Error(
@@ -6529,13 +6530,14 @@ class ChatView extends ItemView {
         localSkill &&
         localSkillHasPrimaryInput &&
         !noteContext &&
+        !passageInMessage &&
         !allUserContentSourceDenied &&
         (
           !currentNoteSourceDenied ||
-          localSkillQuestionNamesConcreteInputFile(text)
+          localSkillQuestionNamesConcreteInputFile(withoutRefusedFiles(text))
         )
       ) {
-        noteContext = await this.scopedLocalSkillInputContext(text, localSkill.name)
+        noteContext = await this.scopedLocalSkillInputContext(withoutRefusedFiles(text), localSkill.name)
         scopedSkillInputPath = noteContext?.path
         if (noteContext) {
           new Notice(`已按你写出的路径锁定这一份文件：${noteContext.filename}`, 4500)

@@ -148,10 +148,11 @@ export function isExplicitCurrentNoteIntent(text: string): boolean {
 
 /**
  * 只说了“这段”，冒号、引号或换行后面还跟着一些字：可能是自己贴的。打开着笔记时照旧带上那篇；
- * 一篇都没打开时不该报“请先点开笔记”，交给 AI 看这句话本身。
+ * 一篇都没打开时不该报“请先点开笔记”，也不按话里出现的文件名去找别的笔记，交给 AI 看这句话本身。
  */
 export function mayCarryOwnPassage(text: string): boolean {
-  return !THIS_NOTE.test(text.normalize('NFKC').replace(/\s+/g, '')) && /这段[^]{0,60}?[:：“「『"\n][^]{20}/u.test(text)
+  const normalized = text.normalize('NFKC').replace(/\s+/g, '')
+  return meansPastedPassage(normalized) || (!THIS_NOTE.test(normalized) && /这段[^]{0,60}?[:：“「『"\n][^]{20}/u.test(text))
 }
 
 /** 明确拒绝读取当前打开/上文锁定的那篇材料。 */
