@@ -682,6 +682,8 @@ export async function runWechatWriter(
 /** 用户说想写什么，再决定用哪几篇笔记；没打开笔记也能写。 */
 async function writeWechatWithNotes(plugin: AiLinziPlugin, opened: TFile | null, blocked: (path: string) => boolean, said = '') {
   const file = opened && !blocked(opened.path) ? opened : null
+  // 点下去就定下打开那篇的内容，和 0.7.133 一样：弹窗开着时同步进来的新内容不带。
+  const text = file ? (await plugin.app.vault.cachedRead(file)).trim() : ''
   const input = await new PromptModal(plugin.app, '公众号写作', '开始写作', [
     {
       key: 'topic',
@@ -696,7 +698,7 @@ async function writeWechatWithNotes(plugin: AiLinziPlugin, opened: TFile | null,
   if (!input || wechatWriterBusy(plugin)) return
   preparingWechatArticle.add(plugin)
   try {
-    await pickNotesThenWrite(plugin, input.topic.trim(), file, blocked)
+    await pickNotesThenWrite(plugin, input.topic.trim(), file && text ? { file, text } : null, blocked)
   } finally {
     preparingWechatArticle.delete(plugin)
   }
@@ -705,18 +707,17 @@ async function writeWechatWithNotes(plugin: AiLinziPlugin, opened: TFile | null,
 /** 正在找笔记、还没把写作请求发出去：这时再点一次，两篇会抢同一条恢复记录。 */
 const preparingWechatArticle = new WeakSet<AiLinziPlugin>()
 
-async function pickNotesThenWrite(plugin: AiLinziPlugin, asked: string, file: TFile | null, blocked: (path: string) => boolean) {
+async function pickNotesThenWrite(plugin: AiLinziPlugin, asked: string, current: { file: TFile; text: string } | null, blocked: (path: string) => boolean) {
   // 太长就先停下，别等打开的笔记发给 AI 看过了才说。
   if (asked.length > LIMITS.WECHAT_TOPIC_MAX) {
     new Notice(`❌ 公众号写作：要求共 ${asked.length.toLocaleString('zh-CN')} 字，超过 ${LIMITS.WECHAT_TOPIC_MAX.toLocaleString('zh-CN')} 字上限，请精简后重试`, 8000)
     return
   }
-  const text = file ? (await plugin.app.vault.cachedRead(file)).trim() : ''
   const picked = await pickSkillNotes(plugin, {
     skill: 'wechat-writer',
     label: '公众号写作',
     request: asked,
-    current: file && text ? { file, text } : null,
+    current,
     blocked,
   })
   if (!picked) return
@@ -724,7 +725,7 @@ async function pickNotesThenWrite(plugin: AiLinziPlugin, asked: string, file: TF
     // 云端要求题目至少 10 个字，用户只写两三个字也要能写。
     topic: picked.request.length < 10 ? `写一篇公众号文章，主题是：${picked.request}` : picked.request,
     fresh: picked.fresh,
-    sourcePath: picked.usedCurrent && file ? file.path : '',
+    sourcePath: picked.usedCurrent && current ? current.file.path : '',
     relatedPaths: picked.files.map((one) => one.path),
     statusId: picked.statusId,
     remark: picked.remark,

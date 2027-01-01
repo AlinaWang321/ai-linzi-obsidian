@@ -97,11 +97,6 @@ export function mentionsRefusal(request: string): boolean {
   return clauses(request).some((part) => NEGATED.test(part) && /笔记|资料|文件|文档|文章|档案|记录|稿|当前|打开的|[这那本][篇份]/u.test(part))
 }
 
-/** 说了要存、要改文件：和云端 lib/plugin-text-skill.ts 的 textSkillSaves 同一个意思。 */
-export function asksToSave(text: string): boolean {
-  return /存(?!在)|写[入进到]|放[进到]|加[进到]|补进|新建|创建|追加|更新|覆盖|导出/u.test(text)
-}
-
 /** 用户补充的话接在原话后面；前后说得不一样，以最后说的为准。 */
 export const SUPPLEMENT = '\n\n补充：'
 export function openNoteStance(request: string): 'use' | 'refuse' | undefined {

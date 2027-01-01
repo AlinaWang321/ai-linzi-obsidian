@@ -22,7 +22,7 @@ import {
   type SceneForApi,
   type VaultReadAccess,
 } from './scene-files'
-import { asksToSave, type SkillNotesDeps } from './skill-notes'
+import { type SkillNotesDeps } from './skill-notes'
 import { readReceiptParts, READ_RECEIPT_MAX_MORE, ReadLedger, type ReadReceipt } from './read-receipt'
 import { VAULT_WORK_NAMES, runVaultWorkTool, recordWorkRead } from './vault-work-tools'
 /**
@@ -6537,13 +6537,6 @@ class ChatView extends ItemView {
           ? '没有打开的笔记。要改的文字就在这句话里的话，把「这段」换成「下面的文字」再发一次；要改的是笔记，先点开它再发。'
           : '没有读取到目标笔记。请先点开要处理的笔记，再重新发送这条要求。')
       }
-      // 用着普通 Skill、回答完它的问题：成品只写在回答里的，直接要成品，不逼它交保存方案。带哪一篇、读哪几篇不受影响。
-      const answersInChat = Boolean(pendingVaultQuestion && localSkill) && this.plugin.skillNotesCached() &&
-        localSkill?.name !== CONSULTATION_WORKFLOW_SKILL_NAME && localSkill?.name !== WEEKLY_BUSINESS_DASHBOARD_SKILL_NAME &&
-        localSkillTurnPolicy?.forceOrganize !== true &&
-        (localSkillTurnPolicy?.output ?? localSkill?.output ?? 'chat') === 'chat' &&
-        // “帮我整理一份介绍”会被当成整理文件的任务，照旧。
-        ![text, pendingVaultQuestion?.question.goal ?? '', this.pendingVaultTask?.goal ?? ''].some((said) => asksToSave(said) || detectVaultAgentIntent(said) === 'organize')
       if (localSkillTurnPolicy?.output === 'update-current-note' && !noteContext) {
         throw new Error(
           `Skill《${localSkill?.name ?? '当前 Skill'}》需要修改当前笔记。请先打开目标笔记后重试。`,
@@ -6830,9 +6823,8 @@ class ChatView extends ItemView {
             // ask_user 是文件任务中的暂停点。用户回答后仍属于同一个写入任务，
             // 必须保持 organize 语义；否则原生通道若临时回退，兼容通道会把它
             // 当普通问答，只输出“请确认吗”的文字而没有可点击确认卡。
-            answersInChat,
             intent: (
-              (pendingVaultQuestion && !answersInChat) ||
+              pendingVaultQuestion ||
               localSkillTurnPolicy?.forceOrganize
                 ? 'organize'
                 : 'auto'
@@ -8076,8 +8068,6 @@ class ChatView extends ItemView {
     contextMode?: PluginContextMode
     /** 上一轮原生 ask_user 的本机续接信息；回答作为同一个 Responses 调用继续。 */
     resumeQuestion?: PendingVaultQuestion
-    /** 文字类 Skill 只在聊天里交稿：回答完它的问题直接要成品，不逼它提交保存方案。 */
-    answersInChat?: boolean
     /** 只带标题的手边文件清单；有它就由 AI 自己申请读正文。 */
     scene?: SceneTurn
     /** 记录这一轮真正交给 AI 的内容，回答下面的回执由它生成。 */
@@ -9479,7 +9469,7 @@ class ChatView extends ItemView {
               (
                 // ask_user 只用于正在执行的文件任务。用户刚回答关键问题后，
                 // 不能再次口头问“要不要创建”；必须继续到可确认方案。
-                (Boolean(input.resumeQuestion) && !input.answersInChat) ||
+                Boolean(input.resumeQuestion) ||
                 (
                   this.pendingVaultTask !== null &&
                   this.pendingVaultTask.stage !== 'previewed' &&
