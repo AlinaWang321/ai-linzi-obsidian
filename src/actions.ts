@@ -438,7 +438,7 @@ class TopicRadarModal extends Modal {
       )
 
     if (this.canFindNotes) {
-      const block = this.contentEl.createDiv({ cls: 'ai-linzi-prompt-block' })
+      const block = this.contentEl.createDiv({ cls: 'ai-linzi-prompt-block ai-linzi-radar-notes' })
       block.createDiv({ text: '想结合哪些笔记？（选填）', cls: 'setting-item-name' })
       block.createDiv({ text: '例：最近两个月的咨询记录、讲涨价的那几篇。留空就不去翻别的笔记。', cls: 'setting-item-description' })
       const textarea = block.createEl('textarea', { cls: 'ai-linzi-prompt-textarea' })
@@ -544,7 +544,7 @@ interface PickedSkillNotes {
   /** 用户的要求，加上后来补的几句。 */
   request: string
   /** 发出去之前那一刻再取：中途点过 × 的已经拿掉。 */
-  fresh: () => { material?: string; sent: Pick<SkillNote, 'title' | 'folder' | 'date' | 'text' | 'draft'>[] }
+  fresh: () => { material?: string; sent: Pick<SkillNote, 'title' | 'folder' | 'date' | 'text' | 'draft'>[]; paths: string[] }
   files: TFile[]
   usedCurrent: boolean
   statusId?: string
@@ -637,6 +637,7 @@ async function pickSkillNotes(plugin: AiLinziPlugin, options: {
       return {
         material: now.useCurrent ? material : undefined,
         sent: now.notes.map(({ title, folder, date, text, draft }) => ({ title, folder, date, text, ...(draft ? { draft } : {}) })),
+        paths: now.notes.map((note) => note.path),
       }
     },
     files: result.notes.map((note) => plugin.app.vault.getAbstractFileByPath(note.path)).filter((file): file is TFile => file instanceof TFile),
@@ -758,20 +759,27 @@ async function submitWechatArticle(plugin: AiLinziPlugin, input: {
       throw new Error(`当前笔记共 ${material.length.toLocaleString('zh-CN')} 字，超过 ${LIMITS.WECHAT_MATERIAL_MAX.toLocaleString('zh-CN')} 字上限；系统没有截取前半段冒充全文，请改用主对话长文档处理`)
     }
     const requestId = plugin.createWechatWriterRequestId()
-    await plugin.setPendingWechatWriterJob({
-      version: 1,
-      requestId,
-      topic,
-      sourcePath: input.sourcePath,
-      createdAt: Date.now(),
-      ...(input.relatedPaths?.length ? { relatedPaths: input.relatedPaths } : {}),
-      ...(statusId ? { statusId } : {}),
-      ...(input.remark ? { remark: input.remark } : {}),
-    })
+    // 存恢复记录的这一下又点了 ×，就按最新的再存一遍：发出去的、写完要关联和改状态的，必须是同一批笔记。
+    let sent = input.fresh?.()
+    for (let latest = sent; ; sent = latest) {
+      const relatedPaths = sent ? sent.paths : input.relatedPaths
+      await plugin.setPendingWechatWriterJob({
+        version: 1,
+        requestId,
+        topic,
+        sourcePath: sent && sent.material === undefined ? '' : input.sourcePath,
+        createdAt: Date.now(),
+        ...(relatedPaths?.length ? { relatedPaths } : {}),
+        ...(statusId ? { statusId } : {}),
+        ...(input.remark ? { remark: input.remark } : {}),
+      })
+      latest = input.fresh?.()
+      if (latest?.material === sent?.material && latest?.paths.join('\n') === sent?.paths.join('\n')) break
+    }
     const text = await plugin.apiText('/api/plugin/v1/skills/wechat-writer', {
       topic,
       // notes 有值（哪怕是空的）就表示走的是先定笔记的新流程，云端会加上“哪些能写成真事”。
-      ...(input.fresh ? { material: input.fresh().material ?? '', notes: input.fresh().sent } : { material }),
+      ...(sent ? { material: sent.material ?? '', notes: sent.sent } : { material }),
       clientRequestId: requestId,
     })
     await saveWechatWriterResult(plugin, plugin.getPendingWechatWriterJob(), text)

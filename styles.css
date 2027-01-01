@@ -3762,6 +3762,7 @@
 /* 技能弹窗多行字段：说明在上、输入框全宽在下（0.7.47，Alina 2026-08-18 拍板） */
 .ai-linzi-prompt-block { margin-bottom: 14px; }
 .ai-linzi-prompt-block .setting-item-description { margin: 4px 0 8px; white-space: pre-line; }
+.ai-linzi-radar-notes { padding-top: 0.75em; border-top: 1px solid var(--background-modifier-border); }
 .ai-linzi-prompt-textarea { width: 100%; resize: vertical; box-sizing: border-box; }
 
 /* CRM 同步弹窗：错配警告（0.7.50） */
