@@ -373,8 +373,6 @@ import {
 import {
   LocalSkillRegistry,
   type ActiveLocalSkillContext,
-  type ResolvedLocalSkill,
-  type ResolvedLocalSkillMatch,
 } from './local-skills'
 import type { LocalSkillExecutor, LocalSkillRunRecord } from './local-skill-executor'
 import {
@@ -5368,27 +5366,6 @@ class ChatView extends ItemView {
    * 才读取这一份正文。它不会建立全文索引、不会扫描同目录正文，也不会把其他候选
    * 内容交给模型；同名或不明确时直接停下让用户补充准确路径。
    */
-  /** 必须吃一份笔记才能跑的 Skill：插件会先把那一份的正文带上。 */
-  private skillTakesOneNote(localSkill: ResolvedLocalSkill): boolean {
-    return localSkill.name === CONSULTATION_WORKFLOW_SKILL_NAME ||
-      localSkill.runtimePolicy?.vaultRead.scope === 'current-note' ||
-      localSkill.runtimePolicy?.vaultRead.scope === 'user-specified-files' ||
-      (!localSkill.runtimePolicy && localSkillForbidsVaultExpansion(localSkill.fullContent))
-  }
-
-  /**
-   * 按用户说的话认 Skill。“先看看那篇，再用某技能”这种说法，只在插件自己不会因此带上任何笔记正文时才认：
-   * 话里说到打开的那篇、带了附件、Skill 必须先带一份笔记的，一律照原来的路走。
-   * 要读哪篇交给 AI 按他的话判断；“不要读”的说法列不全，不能靠认句式来挡。
-   */
-  private async resolveSpokenSkill(text: string, nothingAttached: boolean): Promise<ResolvedLocalSkillMatch> {
-    const allowChained = nothingAttached && resolveCurrentNoteReference(text, Boolean(this.recentCurrentNotePath())) === 'none'
-    const match = await this.localSkills.resolve(text, { allowAutomatic: true, allowChained })
-    return match.kind === 'matched' && match.chained && (match.skill.output === 'update-current-note' || this.skillTakesOneNote(match.skill))
-      ? this.localSkills.resolve(text, { allowAutomatic: true })
-      : match
-  }
-
   private async scopedLocalSkillInputContext(
     question: string,
     skillName: string,
@@ -6390,7 +6367,7 @@ class ChatView extends ItemView {
         ? { kind: 'none' as const }
         : explicitInstalledLocalSkill
           ? explicitLocalSkillMatch
-          : await this.resolveSpokenSkill(text, atSend.attachmentPaths.length === 0 && imageAttachments.length === 0 && !atSend.starterPath)
+          : await this.localSkills.resolve(text, { allowAutomatic: true })
       if (pendingVaultQuestion) {
         const pendingLocalSkillPath = pendingVaultQuestion.message.localSkillPath
         const pendingLocalSkill = pendingLocalSkillPath
@@ -6457,7 +6434,12 @@ class ChatView extends ItemView {
         ? resolveLocalSkillTurnPolicy(localSkill.output, text)
         : undefined
       const localSkillHasPrimaryInput = Boolean(
-        localSkill && this.skillTakesOneNote(localSkill),
+        localSkill && (
+          localSkill.name === CONSULTATION_WORKFLOW_SKILL_NAME ||
+          localSkill.runtimePolicy?.vaultRead.scope === 'current-note' ||
+          localSkill.runtimePolicy?.vaultRead.scope === 'user-specified-files' ||
+          (!localSkill.runtimePolicy && localSkillForbidsVaultExpansion(localSkill.fullContent))
+        ),
       )
       const illustrationEdit = isArticleIllustrationEditIntent(text)
       const singleIllustrationIntent = isSingleArticleIllustrationIntent(text)

@@ -162,35 +162,11 @@ assert.equal(
   core.matchLocalSkillInvocation('/不存在的技能', [consultation, weekly]).kind,
   'missing',
 )
-// “先看看那篇，再用某技能”也是点名（2027-01-01 正式站测出来的：没认出来，按普通对话答了）。
-for (const chained of [
-  '先看看上周那篇笔记，再用咨询简报技能整理',
-  '先搜一下我的报价。然后调用每周经营复盘',
-  '看完那篇，接着用一下「咨询简报」技能',
-]) {
-  for (const allowAutomatic of [true, false]) {
-    const match = core.matchLocalSkillInvocation(chained, [consultation, weekly], { allowAutomatic, allowChained: true })
-    assert.equal(match.kind, 'matched', chained)
-    assert.equal(match.automatic, false, chained)
-    assert.equal(match.chained, true, chained)
-    // 调用的地方没说可以，就当没点名：会带正文的路都不许靠这种说法启动。
-    assert.equal(core.matchLocalSkillInvocation(chained, [consultation, weekly], { allowAutomatic }).kind, 'none', chained)
-  }
+// “先……再用某技能”这版不认，照 0.7.133 按普通对话答。试过加上：技能一启动，打开的笔记、周报资料、
+// 上一轮的技能都可能被自动带上，连着四轮都有漏（2027-01-01）。要再加，先让自动带正文的每条路都能关掉。
+for (const chained of ['先看看上周那篇笔记，再用咨询简报技能整理', '不要读《私人日记》，直接用咨询简报技能总结以下文字：今天下雨']) {
+  assert.equal(core.matchLocalSkillInvocation(chained, [consultation, weekly], { allowAutomatic: true }).kind, 'none', chained)
 }
-for (const refused of ['这次不要再用咨询简报技能', '我们别再用每周经营复盘了', '这次不需要再用咨询简报技能了', '以后禁止再用咨询简报技能', '不要调用任何技能。再用咨询简报技能之前，先问我是否同意。', '请解释“先看笔记，再用咨询简报技能整理”是什么意思', '我昨天先用每周经营复盘表做了统计，今天该看什么？', '先说说咨询简报怎么设计', '我昨天想了想再用别的办法']) {
-  assert.equal(core.matchLocalSkillInvocation(refused, [consultation, weekly], { allowAutomatic: true, allowChained: true }).kind, 'none', refused)
-}
-// 话里有不要读什么的意思，“先……再用……”一律不认：认出来就会去找文件，而“不要读”的说法列不全。
-for (const refused of ['不要读名为《私人日记》的笔记，直接用咨询简报技能总结以下文字：今天下雨，球赛延期。', '《私人日记》就别看了，直接用咨询简报技能整理', '除了日记.md 都可以看，再用咨询简报技能整理', '先看看上周那篇，日记不能发出去，再用咨询简报技能整理', '《私人日记》严禁外传，直接用咨询简报技能总结下面这段', '那篇笔记是私人的，再用咨询简报技能整理']) {
-  assert.equal(core.matchLocalSkillInvocation(refused, [consultation, weekly], { allowAutomatic: false, allowChained: true }).kind, 'none', refused)
-}
-for (const fine of ['先看看别的笔记，再用咨询简报技能整理', '先看看上周那篇，再用咨询简报技能整理，别太正式']) {
-  assert.equal(core.matchLocalSkillInvocation(fine, [consultation, weekly], { allowAutomatic: false, allowChained: true }).kind, 'matched', fine)
-}
-const longAt = Date.now()
-for (const unit of ['不要', '别看', '日记', '不要读日记']) core.matchLocalSkillInvocation(unit.repeat(10_000) + '，再用咨询简报技能', [consultation, weekly], { allowAutomatic: true, allowChained: true })
-core.matchLocalSkillInvocation('「第一个例子\n'.repeat(3_000), [consultation, weekly], { allowAutomatic: true, allowChained: true })
-assert.ok(Date.now() - longAt < 300, '很长的输入不能卡住界面')
 for (const explanatory of [
   '这个 Skill 为什么这样设计？',
   'weekly-business-dashboard 是做什么的？',

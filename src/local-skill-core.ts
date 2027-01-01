@@ -93,7 +93,7 @@ export type LocalSkillMatch =
   | { kind: 'none' }
   | { kind: 'missing' }
   | { kind: 'ambiguous'; skills: LocalSkillDescriptor[] }
-  | { kind: 'matched'; skill: LocalSkillDescriptor; automatic?: boolean; chained?: boolean }
+  | { kind: 'matched'; skill: LocalSkillDescriptor; automatic?: boolean }
 
 function normalizePath(value: string): string {
   return value.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')
@@ -651,47 +651,13 @@ function localSkillAliases(skill: LocalSkillDescriptor): Array<{ alias: string; 
     .filter((item) => item.normalized.length >= 2)
 }
 
-/** 一小句开头的连接词；“不需要再用……”“我昨天先用……”不在小句开头，不算。 */
-const CHAINED_CALL = /^(?:先|再|然后|接着|最后|直接)(?:使用|用|调用|运行|执行|启用|按照|按)(?:一下|我的|这个|那个)?/u
-
-/** 话里有不要读、不要看某样东西的意思。宁可多认：认多了只是和不认“先……再用……”时一样。 */
-const NO = '(?:不(?!错|过|少|久|同)|别(?!的|人|处|家)|勿|禁|拒|无需|避免|除了|除外|排除|忽略|跳过|保密|机密|私密|私人|隐私|仅供|自己看|放着)'
-const CLAUSE = '[^,。;!?\\n]{0,60}'
-const MATERIAL = '(?:读|看|翻|找|查|打开|参考|引用|结合|使用|带上|传|发|给|碰|动|笔记|资料|文件|文档|文章|材料|素材|档案|记录|日记|稿|当前|开着|[这那][一几]?[篇份个]|《|》|\\.[a-z]{2,4})'
-const REFUSES_READING = new RegExp(`${NO}${CLAUSE}${MATERIAL}|${MATERIAL}${CLAUSE}${NO}`, 'iu')
-
-/**
- * “先看看那篇笔记，再用润色技能改”：小句开头的连接词后面紧跟着已有 Skill 的名字，也是点名。
- * 引号里引用的整句话不算；两三个字的短名后面还得有“技能”，免得“再用选题写一篇”误中。
- * 话里说了不要读什么时不认：认出来就会去找文件、带上打开的那篇，说不要读的说法又认不全。
- */
-function chainedCalls(message: string): string[] {
-  const said = message.normalize('NFKC')
-    .replace(/["“「『]([^"”」』]{0,200})["”」』]/gu, (quoted, inside: string) => /[,。;:!?\n]/u.test(inside) ? ' ' : quoted)
-  if (/(?:不要|不用|不必|无需|禁止|不准|别)[^,。;:!?\n]{0,8}(?:skill|技能|工作流)/iu.test(said) || REFUSES_READING.test(said)) return []
-  return said
-    .split(/[,。.;:!?\n]+/u)
-    .map(normalizeText)
-    .filter((clause) => CHAINED_CALL.test(clause))
-    .map((clause) => clause.replace(CHAINED_CALL, ''))
-}
-
-function isNamedByChain(calls: string[], skill: LocalSkillDescriptor): boolean {
-  return localSkillAliases(skill).some((item) => calls.some((call) =>
-    call.startsWith(item.normalized) &&
-    (item.normalized.length >= 4 || /^(?:skill|技能|工作流)/u.test(call.slice(item.normalized.length)))))
-}
-
 export function matchLocalSkillInvocation(
   message: string,
   skills: LocalSkillDescriptor[],
-  options: { allowAutomatic?: boolean; allowChained?: boolean } = {},
+  options: { allowAutomatic?: boolean } = {},
 ): LocalSkillMatch {
   const context = invocationContext(message)
-  const calls = !options.allowChained || context.explicit || context.slash ? [] : chainedCalls(message)
-  const named = calls.length > 0 ? skills.filter((skill) => isNamedByChain(calls, skill)) : []
-  if (named.length > 0) skills = named
-  else if (!context.explicit && !context.slash) {
+  if (!context.explicit && !context.slash) {
     if (!options.allowAutomatic) return { kind: 'none' }
     const normalized = context.normalized
     const automatic = skills
@@ -737,7 +703,7 @@ export function matchLocalSkillInvocation(
   const topScore = candidates[0].score
   const top = candidates.filter((candidate) => candidate.score === topScore)
   if (top.length > 1) return { kind: 'ambiguous', skills: top.map((item) => item.skill) }
-  return { kind: 'matched', skill: top[0].skill, automatic: false, ...(named.length > 0 ? { chained: true } : {}) }
+  return { kind: 'matched', skill: top[0].skill, automatic: false }
 }
 
 const LOCAL_SKILL_UPDATE_ACTION_PATTERN =
