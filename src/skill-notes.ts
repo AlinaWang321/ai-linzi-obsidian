@@ -53,6 +53,8 @@ export interface SkillNotesDeps {
   ask: (body: Record<string, unknown>) => Promise<unknown>
   /** 只要路径：AI 挑中之前，搜到的内容一个字都不发。 */
   search: (query: string) => Promise<string[]>
+  /** 在本机查这几个词在不在这篇里，只回有的那几个；正文不发。 */
+  contains: (path: string, words: string[]) => Promise<string[]>
   read: (path: string, maxChars: number) => Promise<{ text: string; partial: boolean }>
   describe: (path: string) => { title: string; folder: string; date: string; draft?: boolean }
   progress: (text: string) => void
@@ -111,25 +113,6 @@ export function openNoteStance(request: string): 'use' | 'refuse' | undefined {
   return undefined
 }
 
-const NAMES_OTHER_NOTES = /(?:当前|打开的|这[篇份])[^,，。;；!?！？]{0,6}(?:和|跟|与|加上)[^,，。;；!?！？]{0,12}(?:笔记|复盘|记录|文章|资料|逐字稿|[那几][篇份])|(?:结合|参考|对照|加上|连同|根据|按照?|照着|套用)[^,，。;；!?！？]{0,16}(?:(?:以前|之前|过去|别的|其他|另外|那几|几)[^,，。;；!?！？]{0,8}(?:篇|份|笔记|文章|记录|复盘|资料)|(?:写|讲|说|做)过的)/u
-const KEEPS_AWAY = /没|未|避开|跳过|略过|忽略|除/u
-
-/**
- * 除了打开的那篇，还点名要别的：“根据当前笔记，结合《定价复盘》写”。多认了也不要紧，当前这篇照样带着。
- * “继续写，别看《日记》”是不要，不算。
- */
-export function pointsBeyondOpenNote(request: string, openTitle = ''): boolean {
-  const wants = (part: string) => !NEGATED.test(part) && !KEEPS_AWAY.test(part)
-  const said = request.normalize('NFKC')
-  const open = openTitle.replace(/\.[^.]+$/u, '')
-  for (const one of said.matchAll(/《([^《》\n]{1,80})》/gu)) {
-    const before = said.slice(Math.max(0, one.index - 40), one.index).split(/[,。;!?\n]/u).pop() ?? ''
-    const after = said.slice(one.index + one[0].length).slice(0, 20).split(/[,。;!?\n]/u)[0]
-    if (one[1].trim() !== open && wants(before.replace(/《[^《》\n]{1,80}》/gu, '') + after)) return true
-  }
-  return clauses(request).some((part) => wants(part) && NAMES_OTHER_NOTES.test(part))
-}
-
 function decision(value: unknown): SkillNoteDecision {
   const raw = (value && typeof value === 'object' ? value : {}) as Record<string, unknown>
   const strings = (list: unknown) => Array.isArray(list) ? list.filter((one): one is string => typeof one === 'string' && Boolean(one.trim())) : []
@@ -160,8 +143,8 @@ export async function chooseSkillNotes(
     ...(current ? { current: { title: current.title, ...(withheld ? { withheld } : { text: current.text.slice(0, SKILL_NOTES_LIMITS.current) }), totalChars: current.text.length, ...(current.draft ? { draft: true } : {}) } } : {}),
   }
   const searched: string[] = []
-  /** 搜到的笔记，和是哪几个词搜到它的。用户说“别看某一篇”的说法认不全，所以挑中之前只给 AI 标题，不给片段。 */
-  const found = new Map<string, string[]>()
+  /** 搜到的笔记。用户说“别看某一篇”的说法认不全，所以挑中之前只给 AI 标题和“要找的词里面有没有”，不给片段。 */
+  const found = new Set<string>()
   let picked: string[] = []
   // 云端断了也只用他自己点了名的，不拿打开的那篇顶替。
   result.useCurrent = Boolean(current) && stance === 'use'
@@ -173,27 +156,34 @@ export async function chooseSkillNotes(
     for (let round = 1; round <= 2 && step.queries.length > 0; round += 1) {
       deps.progress(`正在你的笔记里找：${step.queries.join('、')}`)
       result.searched = true
-      const lists: { query: string; paths: string[] }[] = []
+      const lists: string[][] = []
       for (const query of step.queries) {
         searched.push(query)
-        lists.push({ query, paths: await deps.search(query) })
+        lists.push(await deps.search(query))
       }
       // 每个词的第一名先进清单，免得一个词就把名额占满。
-      for (let rank = 0; rank < Math.max(0, ...lists.map((list) => list.paths.length)); rank += 1) {
-        for (const { query, paths } of lists) {
-          const hit = paths[rank]
+      for (let rank = 0; rank < Math.max(0, ...lists.map((list) => list.length)); rank += 1) {
+        for (const list of lists) {
+          const hit = list[rank]
           // 打开的那篇单独处理；说了不要用它，也不能从搜索里又冒出来。
           if (!hit || hit === input.current?.path || (stance === 'refuse' && hit === openPath) || unwanted(hit)) continue
-          const words = found.get(hit)
-          if (words) words.push(query)
-          else if (found.size < SKILL_NOTES_LIMITS.candidates) found.set(hit, [query])
+          if (found.size < SKILL_NOTES_LIMITS.candidates) found.add(hit)
         }
       }
-      const paths = [...found.keys()].filter((path) => !deps.blocked(path))
+      // 逐个词查：“王老师 课程大纲”只中了“课程大纲”的，要让 AI 看见里面没有“王老师”，不然它会拿这篇冒充（2027-01-01）。
+      const words = [...new Set(searched.flatMap((query) => query.split(/\s+/u)).filter(Boolean))].slice(0, 24)
+      const inside = new Map<string, string>()
+      for (const path of found) {
+        if (deps.blocked(path)) continue
+        const has = await deps.contains(path, words).catch(() => undefined)
+        const lacks = words.filter((word) => !has?.includes(word))
+        inside.set(path, has ? [has.length ? `里面有：${has.join('、')}` : '', lacks.length ? `没有：${lacks.join('、')}` : ''].filter(Boolean).join('；') : '没能打开核对')
+      }
+      const paths = [...inside.keys()].filter((path) => !deps.blocked(path))
       const { current: opened, ...rest } = base
       step = decision(await deps.ask({
         ...rest, ...(opened && current && !deps.blocked(current.path) ? { current: opened } : {}), searched, last: round === 2,
-        candidates: paths.map((path, index) => ({ ref: `n${index + 1}`, ...deps.describe(path), excerpt: `搜到它的词：${[...new Set(found.get(path))].join('、')}` })),
+        candidates: paths.map((path, index) => ({ ref: `n${index + 1}`, ...deps.describe(path), excerpt: inside.get(path) })),
       }))
       result.missing = step.missing
       picked = step.use.map((ref) => paths[Number(ref.replace(/\D/gu, '')) - 1]).filter((path): path is string => Boolean(path))

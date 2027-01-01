@@ -221,7 +221,7 @@ const PASTED_PASSAGE =
 
 /**
  * 要改的文字可能就贴在这句话里（后面跟着引号、冒号或换行，再有一些字）。
- * 只在一篇笔记都没打开时用：不该报“请先点开笔记”，也不按话里出现的文件名去找别的笔记，交给 AI 看这句话本身。
+ * 只用来在没打开笔记时把提示说清楚：把「这段」换成「下面的文字」就能用；不影响带哪一篇。
  */
 export function mayCarryOwnPassage(text: string): boolean {
   const normalized = text.normalize('NFKC').replace(/\s+/g, '')

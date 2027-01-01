@@ -22,7 +22,7 @@ import {
   type SceneForApi,
   type VaultReadAccess,
 } from './scene-files'
-import { asksToSave, pointsBeyondOpenNote, type SkillNotesDeps } from './skill-notes'
+import { asksToSave, type SkillNotesDeps } from './skill-notes'
 import { readReceiptParts, READ_RECEIPT_MAX_MORE, ReadLedger, type ReadReceipt } from './read-receipt'
 import { VAULT_WORK_NAMES, runVaultWorkTool, recordWorkRead } from './vault-work-tools'
 /**
@@ -747,8 +747,6 @@ interface WireMessage {
   localSkillStatus?: boolean
   /** 「公众号写作」「选题雷达」按钮的进度条：只给人看，凡是往前数几条、取上一条回复的地方都当它不存在。 */
   buttonProgress?: boolean
-  /** 这一轮要改的文字是用户贴在话里的：读过的笔记只是参考，下一轮“继续改这段”不能把它当成原稿去改。 */
-  ownPassage?: boolean
   /** 可恢复的本机技能执行状态；重载后用于把孤儿“生成中”收口为明确失败。 */
   localSkillRun?: LocalSkillRunState
   /** 只保留用户本轮上传的图片名称；图片数据不写本机或云端历史。 */
@@ -2909,6 +2907,13 @@ export default class AiLinziPlugin extends Plugin {
         })
         return results.map((one) => one.path).filter((path) => !blocked(path))
       },
+      contains: async (path, words) => {
+        const file = this.app.vault.getAbstractFileByPath(path)
+        if (blocked(path) || !(file instanceof TFile)) return []
+        const text = file.extension === 'md' ? await this.app.vault.cachedRead(file) : (await this.vaultSearch.readPathForRecentBatch(path)).text
+        const inside = `${path}\n${text}`.normalize('NFKC').toLocaleLowerCase()
+        return words.filter((word) => inside.includes(word.normalize('NFKC').toLocaleLowerCase()))
+      },
       read: async (path, maxChars) => {
         if (blocked(path)) throw new Error('这份文件不能读')
         const note = await this.vaultSearch.readPathForRecentBatch(path, { maxChars })
@@ -4662,7 +4667,6 @@ class ChatView extends ItemView {
 
   private recentCurrentNotePath(): string | undefined {
     for (const message of this.talk().slice(-6).reverse()) {
-      if (message.ownPassage) return undefined
       const sources = message.vaultSources ?? []
       const path = selectLockedConversationSource(sources)
       if (!path) continue
@@ -6086,10 +6090,6 @@ class ChatView extends ItemView {
     if (this.sending) return
     const turnAbort = new AbortController()
     this.activeTurnAbort = turnAbort
-    // 0.7.133 里这种话不会去翻别的笔记，也就不会留下断点；新做法用完也不留，免得下一轮“继续，别看日记”把它自动再发一遍。
-    const turnStartedAt = Date.now()
-    const turnSessionId = this.sessionId
-    let newChatFlow = false
     this.sending = true
     this.restoreEpoch += 1
     const settled = this.trackTurn()
@@ -6108,8 +6108,6 @@ class ChatView extends ItemView {
       previousPath: this.previousNotePath(),
       lastSourced: this.lastSourcedTurn(),
       starterPath: this.starterNotePath,
-      nothingAttached: this.authorizedContentPaths.length === 0 && this.uploadedSpreadsheetAttachments.length === 0 &&
-        !this.longDocumentPath && imageAttachments.length === 0,
     }
     this.starterNotePath = ''
     const ledger = new ReadLedger()
@@ -6466,10 +6464,6 @@ class ChatView extends ItemView {
       const allUserContentSourceDenied = isAllUserContentSourceExplicitlyDenied(text)
       const currentNoteSourceDenied =
         allUserContentSourceDenied || isCurrentNoteSourceExplicitlyDenied(text)
-      // 经营周报、咨询闭环各有固定流程，会自己收集资料：下面几条新规则都不套用，和 0.7.133 完全一样。
-      const flexibleSkill = localSkill?.name !== CONSULTATION_WORKFLOW_SKILL_NAME && localSkill?.name !== WEEKLY_BUSINESS_DASHBOARD_SKILL_NAME
-        ? localSkill
-        : undefined
       // “处理当前笔记”按钮锁定的那一篇；用户在同一句里又说不用它时，以说的为准。
       const starterPath = currentNoteSourceDenied ? '' : atSend.starterPath
       const currentNoteReference = starterPath
@@ -6538,23 +6532,18 @@ class ChatView extends ItemView {
       if (starterPath && currentNoteRequested && !noteContext) {
         throw new Error(`《${sceneFileTitle(starterPath)}》已经移动、改名或是空白笔记，没有发送。请重新打开它再试。`)
       }
-      // 用着普通 Skill、成品只写在回答里。对话里的新做法只管这一种：要存文件的会留下待确认的任务，照旧和 0.7.133 一样。
-      const answersInChat = Boolean(flexibleSkill) && this.plugin.skillNotesCached() &&
+      if (currentNoteRequested && !noteContext) {
+        throw new Error(localSkill && mayCarryOwnPassage(text)
+          ? '没有打开的笔记。要改的文字就在这句话里的话，把「这段」换成「下面的文字」再发一次；要改的是笔记，先点开它再发。'
+          : '没有读取到目标笔记。请先点开要处理的笔记，再重新发送这条要求。')
+      }
+      // 用着普通 Skill、回答完它的问题：成品只写在回答里的，直接要成品，不逼它交保存方案。带哪一篇、读哪几篇不受影响。
+      const answersInChat = Boolean(pendingVaultQuestion && localSkill) && this.plugin.skillNotesCached() &&
+        localSkill?.name !== CONSULTATION_WORKFLOW_SKILL_NAME && localSkill?.name !== WEEKLY_BUSINESS_DASHBOARD_SKILL_NAME &&
         localSkillTurnPolicy?.forceOrganize !== true &&
         (localSkillTurnPolicy?.output ?? localSkill?.output ?? 'chat') === 'chat' &&
-        // 上一轮还留着没确认的任务（“继续写，别看《日记》”这句里没再提要存）：照旧按原来的任务走。
-        (Boolean(pendingVaultQuestion) || !this.pendingVaultTask) &&
-        // “帮我整理一份介绍”会被当成整理文件的任务，留下断点。
-        ![text, this.pendingVaultTask?.goal ?? ''].some((said) => detectVaultAgentIntent(said) === 'organize') &&
-        !asksToSave(`${pendingVaultQuestion?.question.goal ?? ''}\n${this.pendingVaultTask?.goal ?? ''}\n${text}`)
-      // 一篇都没打开、也没带附件，0.7.133 会在这里报“请先点开笔记”；要改的文字就贴在话里时，改成交给 Skill 看这句话本身。
-      // 只管这一种：别的时候带哪一篇、锁定哪一篇都和 0.7.133 一样，少带一次，下一轮“继续改这篇”就会改到别的笔记上。
-      const passageGoesOn = answersInChat && this.talk().filter((message) => message.role === 'assistant').at(-1)?.ownPassage === true
-      const passageInMessage = currentNoteRequested && !noteContext && answersInChat && atSend.nothingAttached &&
-        !singleIllustrationIntent && (mayCarryOwnPassage(text) || passageGoesOn)
-      if (currentNoteRequested && !noteContext && !passageInMessage) {
-        throw new Error('没有读取到目标笔记。请先点开要处理的笔记，再重新发送这条要求。')
-      }
+        // “帮我整理一份介绍”会被当成整理文件的任务，照旧。
+        ![text, pendingVaultQuestion?.question.goal ?? '', this.pendingVaultTask?.goal ?? ''].some((said) => asksToSave(said) || detectVaultAgentIntent(said) === 'organize')
       if (localSkillTurnPolicy?.output === 'update-current-note' && !noteContext) {
         throw new Error(
           `Skill《${localSkill?.name ?? '当前 Skill'}》需要修改当前笔记。请先打开目标笔记后重试。`,
@@ -6565,7 +6554,6 @@ class ChatView extends ItemView {
         localSkill &&
         localSkillHasPrimaryInput &&
         !noteContext &&
-        !passageInMessage &&
         !allUserContentSourceDenied &&
         (
           !currentNoteSourceDenied ||
@@ -6677,17 +6665,12 @@ class ChatView extends ItemView {
       // 直接把锁定正文交给模型；不能再让全库文件引擎按标题/关键词搜索，
       // 否则同名候选会反过来覆盖用户刚刚指明的来源。只有用户明确要求
       // 结合知识库、目录或其他资料时才扩大到 Vault 工具循环。
-      const beyondOpenNote = Boolean(noteContext) && answersInChat && pointsBeyondOpenNote(text, noteContext?.filename)
-      newChatFlow = passageInMessage || beyondOpenNote
       const currentNoteOnlyTurn = Boolean(
         noteContext &&
           !starterWithAttachments &&
           currentNoteReference !== 'none' &&
           !consultationWorkflowTaskTurn &&
           !shouldSearchVaultBeyondCurrentNote(text) &&
-          // 用着 Skill、又点名要别的笔记，成品只写在回答里：交给能找笔记的流程，当前这篇照样带着。
-          // 要存文件的照旧只用当前这篇：那会留下待确认的任务，下一轮“继续写，别看《日记》”会把日记自动再发一遍。
-          !beyondOpenNote &&
           (
             !localSkill ||
             (
@@ -7029,7 +7012,6 @@ class ChatView extends ItemView {
         role: 'assistant',
         parts: [{ type: 'text', text: visibleAnswer }],
         vaultSources: answerSources,
-        ...(passageInMessage || (passageGoesOn && !noteContext) ? { ownPassage: true } : {}),
         openNotePath: aiReadsFiles && answerSources?.length ? atSend.currentPath ?? '' : undefined,
         readReceipt: aiReadsFiles
           ? { ...(answer.startsWith('⚠️') ? { hidden: true as const } : {}), ...ledger.toReceipt() }
@@ -7150,11 +7132,6 @@ class ChatView extends ItemView {
       }
       if (options.localSkillChoiceOfferId && !stopped) throw e
     } finally {
-      if (newChatFlow && this.sessionId === turnSessionId && this.pendingVaultTask && this.pendingVaultTask.createdAt >= turnStartedAt) {
-        this.vaultBatchToolResults.delete(this.pendingVaultTask.id)
-        this.pendingVaultTask = null
-        void this.persistNow()
-      }
       this.sending = false
       if (this.activeTurnAbort === turnAbort) this.activeTurnAbort = null
       this.activeTurnLedger = null

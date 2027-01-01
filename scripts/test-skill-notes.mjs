@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { build } from 'esbuild'
 const out = await build({ entryPoints: [new URL('../src/skill-notes.ts', import.meta.url).pathname], bundle: true, write: false, format: 'esm', platform: 'node', external: ['obsidian'] })
-const { chooseSkillNotes, mentionsRefusal, pointsAtOpenNote, openNoteStance, pointsBeyondOpenNote, refusesAllNotes, skillNotesQuestion } = await import(`data:text/javascript;base64,${Buffer.from(out.outputFiles[0].text).toString('base64')}`)
+const { chooseSkillNotes, mentionsRefusal, pointsAtOpenNote, openNoteStance, refusesAllNotes, skillNotesQuestion } = await import(`data:text/javascript;base64,${Buffer.from(out.outputFiles[0].text).toString('base64')}`)
 
 const vault = { '定价/陪跑为什么涨价.md': '我把陪跑从 9800 涨到 12800', '客户/何姐.md': '何姐想转行', '长/长文.md': '长'.repeat(50_000), '坏/打不开.md': null }
 const current = { path: '日记/今天.md', title: '今天', text: '今天下雨' }
@@ -10,6 +10,7 @@ const run = async (request, answers, { blocked = () => false, ...extra } = {}) =
   const result = await chooseSkillNotes({ skill: 'wechat-writer', request, current, ...extra }, {
     ask: async (body) => { asked.push(structuredClone(body)); const one = answers.shift(); if (one instanceof Error) throw one; return { useCurrent: false, queries: [], use: [], missing: '', ...one } },
     search: async (query) => { searched.push(query); return Object.keys(vault).filter((path) => query.split(' ').some((word) => path.includes(word) || vault[path]?.includes(word))) },
+    contains: async (path, words) => words.filter((word) => path.includes(word) || vault[path]?.includes(word)),
     read: async (path, max) => { if (vault[path] === null) throw new Error('打不开'); return { text: vault[path].slice(0, max), partial: vault[path].length > max } },
     describe: (path) => ({ title: path.split('/').at(-1).replace('.md', ''), folder: path.split('/')[0], date: '2026-12-01', ...(path.startsWith('AI霖子输出/') ? { draft: true } : {}) }),
     progress: () => {},
@@ -139,15 +140,19 @@ for (const request of ['写涨价，打开的那个文档不需要', '写涨价�
   const { result } = await run('不要用这篇，参考涨价复盘写', [{ queries: ['涨价'] }, { use: ['n1'] }], { current: { ...current, text: '字'.repeat(196_000) }, maxTotal: 195_000 })
   assert.equal(result.notes.length, 1)
 }
-// AI 挑中之前，搜到的内容一个字都不发：只给标题、文件夹、日期和搜到它的词。“别看某一篇”的说法认不全，不能靠认说法来挡
+// AI 挑中之前，搜到的内容一个字都不发：只给标题、文件夹、日期和要找的词里面有没有。“别看某一篇”的说法认不全，不能靠认说法来挡
 {
   vault['日记/涨价日记.md'] = '涨价这件事我很怕'; vault['日记/2026-12-31.md'] = '涨价前一晚没睡'
   for (const said of ['写为什么陪跑涨价', '参考涨价复盘，你没权限看那篇日记', '参考涨价复盘，避开《2026-12-31》那篇', '写涨价，《涨价日记》你就当没见过']) {
     const { asked } = await run(said, [{ queries: ['涨价', '陪跑'] }, {}])
     assert.ok(asked[1].candidates.length > 0, said)
-    for (const one of asked[1].candidates) { assert.match(one.excerpt, /^搜到它的词：/, said); assert.ok(!/很怕|没睡|9800/.test(JSON.stringify(one)), said) }
+    for (const one of asked[1].candidates) { assert.match(one.excerpt, /^(?:里面有：[^；]+)?；?(?:没有：.+)?$/, said); assert.ok(!/很怕|没睡|9800/.test(JSON.stringify(one)), said) }
   }
-  assert.equal((await run('写涨价', [{ queries: ['涨价', '陪跑'] }, {}])).asked[1].candidates.find((one) => one.title === '陪跑为什么涨价').excerpt, '搜到它的词：涨价、陪跑')
+  assert.equal((await run('写涨价', [{ queries: ['涨价', '陪跑'] }, {}])).asked[1].candidates.find((one) => one.title === '陪跑为什么涨价').excerpt, '里面有：涨价、陪跑')
+  // “王老师 课程大纲”一起搜、只中了“课程大纲”：要让 AI 看见里面没有“王老师”，不然它会拿这篇冒充
+  vault['课程/简历小课_大纲.md'] = '简历小课的课程大纲'
+  assert.equal((await run('结合给王老师写的课程大纲写一篇', [{ queries: ['王老师 课程大纲'] }, {}])).asked[1].candidates.find((one) => one.title === '简历小课_大纲').excerpt, '里面有：课程大纲；没有：王老师')
+  delete vault['课程/简历小课_大纲.md']
   // 点名说了不看、又认得出来的：连标题都不给
   for (const said of ['别看', '不允许看', '不能用', '严禁参考', '不希望你看']) {
     const { asked } = await run(`参考涨价复盘，${said}《涨价日记》`, [{ queries: ['涨价'] }, {}]); assert.ok(!asked[1].candidates.some((one) => one.title === '涨价日记'), said)
@@ -171,11 +176,6 @@ for (const request of ['写涨价，打开的那个文档不需要', '写涨价�
   assert.equal(midway.asked[1].candidates.length, 1)
   assert.deepEqual([midway.result.notes, midway.result.useCurrent], [[], false])
 }
-assert.ok(!pointsBeyondOpenNote('把当前笔记《今天》写成公众号', '今天.md'), '点名的就是打开的这篇')
-for (const text of ['用当前笔记和《定价复盘》写一篇文章', '用当前笔记和我的定价复盘写', '根据当前笔记，结合《定价复盘》写一篇', '用这篇，参考我以前那几篇写', '把这篇改一下，结合我之前写的文章', '照着我讲过的那套写']) assert.ok(pointsBeyondOpenNote(text), text)
-for (const text of ['根据当前笔记写一篇', '参考这篇的语气写', '写三条朋友圈', '按照三段式写']) assert.ok(!pointsBeyondOpenNote(text), text)
-for (const text of ['继续写，别看《日记》', '根据当前笔记写，不要参考《日记》', '《日记》没授权你看', '用这篇写，避开《日记》', '根据当前笔记写，别参考我以前那几篇文章']) assert.ok(!pointsBeyondOpenNote(text), text)
-assert.ok(pointsBeyondOpenNote('根据当前笔记，参考《定价复盘》写，别看《日记》'), '一份要、一份不要')
 for (const text of ['写涨价，不要看我的笔记', '参考下面这段写，别翻我的笔记', '根据我说的写，不用看笔记']) assert.ok(refusesAllNotes(text), text)
 for (const text of ['不要看客户笔记，结合我的复盘写', '写涨价', '参考《谈薪话术》，别的笔记不要看']) assert.ok(!refusesAllNotes(text), text)
 for (const text of ['就用这篇，别用别的', '用这篇', '别用太正式的语气改这篇，就用这篇写',  '把这篇写成公众号', '根据当前笔记写', '用打开的那篇写', '用正在看的笔记写']) assert.ok(pointsAtOpenNote(text), text)

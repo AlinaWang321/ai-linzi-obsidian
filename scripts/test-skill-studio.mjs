@@ -1098,7 +1098,7 @@ assert.match(
   mainSource,
   /vaultAccess: true,/,
 )
-assert.match(mainSource, /!passageInMessage &&[^]{0,400}scopedLocalSkillInputContext\(text, localSkill\.name\)/)
+assert.match(mainSource, /scopedLocalSkillInputContext\(text, localSkill\.name\)/)
 // 两个按钮的进度条只给人看：往前数几条、取上一条回复、看聊过哪篇，都不能数到它。
 // 数到了，「继续改这篇」会丢掉锁定的稿子，「用刚才的回复覆盖」会写进一句「选题写好了」（2027-01-01）。
 assert.match(mainSource, /private talk\(\): WireMessage\[\] \{\s*return this\.messages\.slice\(this\.historyCutIndex\(\)\)\.filter\(\(message\) => !message\.buttonProgress\)/)
@@ -1107,16 +1107,10 @@ assert.match(mainSource, /private lastAssistantContentForReplace\(\)[^]{0,80}?fo
 assert.match(mainSource, /private isFirstTurnAfterCut\(\)[^]{0,120}?!this\.talk\(\)\.some/)
 assert.doesNotMatch(mainSource, /this\.messages\.length - (?:[3-9]|\d\d)/, '往前数几条要用 talk()，不能直接数 this.messages')
 assert.match(mainSource, /view\.postSkillStatus\(text, undefined, false, undefined, receipt, true\)/)
-// 对话里带哪一份、锁定哪一份和 0.7.133 一样；“不要读日记.md”只在两个按钮里拦（少带一次，下一轮“继续改这篇”就会改错笔记）。
-assert.doesNotMatch(mainSource, /refusesNamedFile/)
-// 开着笔记又点名别的：只在聊天里交稿时才去找；要存文件的和 0.7.133 一样。
-assert.match(mainSource, /\(Boolean\(pendingVaultQuestion\) \|\| !this\.pendingVaultTask\) &&/, '还留着没确认的存文件任务时，不按聊天交稿处理')
-assert.match(mainSource, /const beyondOpenNote = Boolean\(noteContext\) && answersInChat && pointsBeyondOpenNote\(text, noteContext\?\.filename\)/)
-assert.match(mainSource, /\.some\(\(said\) => detectVaultAgentIntent\(said\) === 'organize'\) &&\s*!asksToSave/, '“帮我整理一份”会被当成整理文件，照旧走原流程')
-assert.match(mainSource, /if \(newChatFlow && this\.sessionId === turnSessionId && this\.pendingVaultTask && this\.pendingVaultTask\.createdAt >= turnStartedAt\)/, '新做法用完不留断点')
-assert.match(mainSource, /if \(message\.ownPassage\) return undefined\s*const sources = message\.vaultSources/, '参考过的笔记不能变成要改的原稿')
-// 正式版不会带出去的正文，新规则也不能带：经营周报不放开；只是说不用打开的那篇时，不改成按文件名找另一份。
-assert.match(mainSource, /nothingAttached: this\.authorizedContentPaths\.length === 0 && this\.uploadedSpreadsheetAttachments\.length === 0 &&\s*!this\.longDocumentPath && imageAttachments\.length === 0/)
+// 对话里带哪一份、锁定哪一份和 0.7.133 一样：2027-01-01 试过四种放宽，Codex 每轮都能找到让“继续改这篇”改错笔记的说法，全部撤回。
+// 要放宽，先把“锁定的是哪一篇”和“这一轮带不带正文”分成两件事存。
+assert.doesNotMatch(mainSource, /refusesNamedFile|pointsBeyondOpenNote|passageInMessage/)
+assert.match(mainSource, /const answersInChat = Boolean\(pendingVaultQuestion && localSkill\)[^]{0,800}?\.some\(\(said\) => asksToSave\(said\) \|\| detectVaultAgentIntent\(said\) === 'organize'\)/, '只有回答追问、又没人要存时，才不逼它交保存方案')
 assert.match(mainSource, /localSkillHasPrimaryInput \|\| skillUpdaterTurn\s*\? undefined\s*:\s*await this\.authorizedContentContext/)
 assert.match(
   mainSource,
@@ -1268,7 +1262,7 @@ assert.match(
 )
 assert.match(
   runSendTurnSource,
-  /const passageInMessage = currentNoteRequested && !noteContext && answersInChat && atSend\.nothingAttached &&\s*!singleIllustrationIntent && \(mayCarryOwnPassage\(text\) \|\| passageGoesOn\)\s*if \(currentNoteRequested && !noteContext && !passageInMessage\) \{\s*throw new Error\('没有读取到目标笔记/,
+  /if \(currentNoteRequested && !noteContext\) \{\s*throw new Error\([^]{0,260}?'没有读取到目标笔记/,
   '只有本轮真正要求当前笔记时，才能触发 Markdown 标签页门禁',
 )
 assert.match(

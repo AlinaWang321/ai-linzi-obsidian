@@ -49,7 +49,7 @@ assert.match(source, /active\?\.extension\.toLowerCase\(\) === 'md'/, '当前笔
 assert.match(source, /已把当前笔记作为本轮主要材料：\$\{noteContext\.filename\}/, '自动读取时必须明确提示实际附带的主要笔记')
 assert.match(
   source,
-  /if \(currentNoteRequested && !noteContext && !passageInMessage\) \{\s*throw new Error/,
+  /if \(currentNoteRequested && !noteContext\)/,
   '明确要求当前笔记但读取失败时必须阻止请求，不能让模型猜测',
 )
 assert.match(source, /sourceId: `current-note:\$\{noteContext\.path\}`/, '当前笔记来源必须只保留路径标记供连续对话锁定')
