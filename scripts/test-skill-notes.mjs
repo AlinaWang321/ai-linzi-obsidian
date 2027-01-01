@@ -193,6 +193,13 @@ for (const said of ['只用《报价》，不要看别的', '只用《报价》�
 }
 // 点的就是打开的这篇、或者没提别的，照旧给开头，AI 才判断得了材料够不够
 for (const said of ['写写下雨这件事', '结合《今天》写一篇', '只用打开的这篇写', '根据这篇写']) assert.ok(JSON.stringify((await run(said, [{}])).asked).includes(current.text), said)
+// 补充时改口：以最后说的为准；只是多加一篇的，原来那篇照用
+for (const said of ['根据当前笔记和《采访》写一篇\n\n补充：那就只用《报价》，其他都不要看', '用这篇，结合《背景资料》\n\n补充：改成只用《年度复盘》，别的不要看']) {
+  const { asked, result } = await run(said, [{}])
+  assert.ok(!JSON.stringify(asked).includes(current.text) && !result.useCurrent, said)
+}
+assert.equal((await run('根据当前笔记写一篇\n\n补充：再结合《陪跑为什么涨价》', [{}])).result.useCurrent, true)
+assert.equal((await run('结合《采访》写\n\n补充：那就只用打开的这篇', [{}])).result.useCurrent, true)
 assert.equal((await run('结合《陪跑为什么涨价》和今天这篇写', [{ useCurrent: true }])).result.useCurrent, true, '只给了标题也能选中')
 assert.equal(limitsToOthers(`只${'看'.repeat(30_000)}《${'报'.repeat(30_000)}`, '今天'), true)
 
