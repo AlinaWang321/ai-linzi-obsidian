@@ -355,7 +355,7 @@ import {
   isLocalSkillListIntent,
   localSkillForbidsVaultExpansion,
   localSkillQuestionNamesConcreteInputFile,
-  withoutRefusedFiles,
+  refusesNamedFile,
   localSkillQuestionNamesInputFile,
   resolveLocalSkillScopedInput,
   localSkillMenuTitle,
@@ -5403,6 +5403,7 @@ class ChatView extends ItemView {
       }
       return undefined
     }
+    if (refusesNamedFile(question, resolution.path)) return undefined
     const file = this.app.vault.getAbstractFileByPath(resolution.path)
     if (!(file instanceof TFile)) {
       throw new Error(`已锁定的文件刚刚被移动或删除：${resolution.path}`)
@@ -6534,10 +6535,10 @@ class ChatView extends ItemView {
         !allUserContentSourceDenied &&
         (
           !currentNoteSourceDenied ||
-          localSkillQuestionNamesConcreteInputFile(withoutRefusedFiles(text))
+          localSkillQuestionNamesConcreteInputFile(text)
         )
       ) {
-        noteContext = await this.scopedLocalSkillInputContext(withoutRefusedFiles(text), localSkill.name)
+        noteContext = await this.scopedLocalSkillInputContext(text, localSkill.name)
         scopedSkillInputPath = noteContext?.path
         if (noteContext) {
           new Notice(`已按你写出的路径锁定这一份文件：${noteContext.filename}`, 4500)

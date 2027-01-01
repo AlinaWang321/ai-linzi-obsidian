@@ -229,14 +229,20 @@ export type LocalSkillScopedInputResolution =
   | { status: 'ambiguous'; paths: string[] }
   | { status: 'missing' }
 
-/**
- * “不要读日记.md”里的文件名不是点名要用它：找输入文件之前先去掉这半句。
- * “不要读取当前笔记只读取 a.md”后半句留着；“特别参考 a.md”“不要看漏”不是不让读。
- */
-const REFUSED_FILE = /(?:不要|(?<![特分个级类区识告])别|不用|不必|无需|不许|不准|禁止|勿)(?:再|去)?(?:读取?|查?看|翻|打开|参考|引用)(?!错|漏|成)(?:(?!(?:只|仅)(?:读|看|用|处理|参考)|而是)[^,，。;；!！?？\n]){0,200}/gu
+const NOT_READ = '(?:不要|(?<![特分个级类区识告])别|不用|不必|无需|不许|不准|禁止|勿)(?:再|去)?(?:读取?|查?看|翻|打开|参考|引用)(?!错|漏|成)'
+const REFUSED_BEFORE = new RegExp(`${NOT_READ}(?:我|你|的|那|这|[篇份个]|文件|笔记|[《「『"“\\s]|[^\\s,，。;；!！?？]*/)*$`, 'u')
+const REFUSED_AFTER = new RegExp(`^(?:\\.[a-z]{2,4})?[》」』"”\\s]*(?:这[篇份个])?(?:也|都|就|先|请|千万)*${NOT_READ}`, 'u')
 
-export function withoutRefusedFiles(question: string): string {
-  return question.replace(REFUSED_FILE, '')
+/**
+ * 按文件名找到输入以后再核一遍：“不要读日记.md”“日记.md 也不要读”里的那一份不能发出去。
+ * 只用来拦，不改前面怎么找，所以只会少发、不会换成另一份；每一处提到它都说了不要读才拦。
+ */
+export function refusesNamedFile(question: string, path: string): boolean {
+  const said = question.normalize('NFKC').toLocaleLowerCase()
+  const stem = withoutExtension(path.split('/').pop() ?? '').normalize('NFKC').toLocaleLowerCase()
+  const parts = stem ? said.split(stem) : []
+  return parts.length > 1 && parts.length < 20 && parts.slice(1).every((after, index) =>
+    REFUSED_BEFORE.test(parts[index].slice(-60)) || REFUSED_AFTER.test(after.slice(0, 30)))
 }
 
 export function localSkillQuestionNamesInputFile(question: string): boolean {
