@@ -189,6 +189,8 @@ export function shouldUseCurrentNote(text: string, continuingCurrentNoteTask = f
 export function resolveCurrentNoteReference(
   text: string,
   hasLockedContext: boolean,
+  /** 填 false 就不管话里有没有贴文字，判断和 0.7.133 完全一样。 */
+  seesPassage = true,
 ): CurrentNoteReference {
   const normalized = text.normalize('NFKC').replace(/\s+/g, '')
   if (
@@ -196,7 +198,7 @@ export function resolveCurrentNoteReference(
     isCurrentNoteSourceExplicitlyDenied(normalized)
   ) return 'none'
   // 已经锁定一篇时照旧跟着那一篇：“继续改这段：「……」”不能丢掉它，去读此刻打开的别的笔记。
-  if (!hasLockedContext && meansPastedPassage(normalized)) return 'none'
+  if (seesPassage && !hasLockedContext && meansPastedPassage(normalized)) return 'none'
   if (isExplicitCurrentNoteIntent(normalized)) {
     if (ACTIVE_CURRENT_NOTE_REFERENCE.test(normalized)) return 'active'
     return hasLockedContext ? 'locked' : 'active'
@@ -229,6 +231,13 @@ const REFUSES_CURRENT_NOTE = new RegExp(
 
 export function refusesCurrentNote(text: string): boolean {
   return REFUSES_CURRENT_NOTE.test(text.normalize('NFKC').replace(/\s+/g, ''))
+}
+
+const NOTE_PART = /(?:(?:当前|打开的|这[篇份个])?(?:笔记|文档|文件|文章|逐字稿|稿子|内容|记录|会议|周报|日报|复盘|这段)|这[篇份])(?:的|里|中)(?:原|旧|小|大|副)?(?:标题|题目|开头|结尾|语气|口吻|风格|格式|结构|排版|观点|说法|名字|配图|图片)/gu
+
+/** “不要用这篇文章的原标题”说的是标题，不是整篇：判断要不要用那篇之前先拿掉这种说法。 */
+export function withoutNoteParts(text: string): string {
+  return text.normalize('NFKC').replace(/\s+/g, '').replace(NOTE_PART, '')
 }
 
 /**

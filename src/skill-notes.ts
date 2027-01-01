@@ -1,4 +1,4 @@
-import { isAllUserContentSourceExplicitlyDenied, isCurrentNoteSourceExplicitlyDenied, refusesCurrentNote } from './current-note-intent'
+import { isAllUserContentSourceExplicitlyDenied, isCurrentNoteSourceExplicitlyDenied, refusesCurrentNote, withoutNoteParts } from './current-note-intent'
 import { refusesNamedFile } from './local-skill-core'
 import { deniesNotes } from './vault-agent-core'
 
@@ -69,7 +69,8 @@ const REFUSES = new RegExp(`(?:不要|别|不用|不必|无需|不想|不许|不
 
 /** 不要用打开的这篇。 */
 export function refusesOpenNote(request: string): boolean {
-  return refusesCurrentNote(request) || isCurrentNoteSourceExplicitlyDenied(request) || REFUSES.test(plain(request))
+  const said = withoutNoteParts(request)
+  return refusesCurrentNote(said) || isCurrentNoteSourceExplicitlyDenied(said) || REFUSES.test(said)
 }
 
 /** 说的就是要用打开的那一篇。“这篇文章写给新手”说的是要写的那篇，“别用这篇”是不要，都不算。 */
@@ -97,10 +98,13 @@ export function mentionsRefusal(request: string): boolean {
  * 话里有“某样东西别看”的意思：搜到的先只给标题，不给片段，由 AI 按他的话挑，挑中了才读正文。
  * 宁可多认：认多了只是少给几段片段。这里不去猜他不让看的是哪一篇，猜不准。
  */
-const HOLDS_BACK = /不(?:要|用|必|想|许|准|得|能|可|该|需|希望|看|读|翻|找|查|参考|引用|包括|包含)|别(?!的|人|处|家)|勿|禁|拒|无需|避免|除了|除外|除开|排除|忽略|跳过|保密|机密|私密|私人|隐私|自己[看留]|放着/u
-const KEPT_BACK = /[读翻查《]|看(?!好|重|到|来|起)|打开|参考|引用|结合|带上|传给|发给|发出|给(?:你|AI|ai)|笔记|资料|文件|文档|文章|材料|素材|档案|记录|日记|复盘|稿|当前|[这那][一几]?[篇份本]|\.[a-z]{2,4}/u
+const HOLDS_BACK = /不(?!错|过是|仅|但|光|断|论|管|同|知道|是|会|敢|够|太|怎么|好意思)|别(?!的|人|处|家)|勿|禁|拒|无需|避免|除了|除外|除开|排除|忽略|跳过|保密|机密|私密|私人|隐私|自己[看留]|放着/gu
+const KEPT_BACK = /[读翻查《碰动拿提传]|看(?!好|重|到|来|起)|用(?!太|得|词|语|户|心|力)|打开|参考|引用|结合|带上|发给|发出|公开|泄露|说出去|给(?:你|AI|ai)|笔记|资料|文件|文档|文章|材料|素材|档案|记录|日记|复盘|名单|稿|当前|[这那][一几]?[篇份本]|\.[a-z]{2,4}/u
 export function holdsSomethingBack(request: string): boolean {
-  return request.normalize('NFKC').split(/[,，。;；!！?？\n]/u).some((part) => HOLDS_BACK.test(part) && KEPT_BACK.test(part))
+  return request.normalize('NFKC').split(/[,，。;；!！?？\n]/u).some((part) => {
+    const rest = part.replace(HOLDS_BACK, '')
+    return rest !== part && KEPT_BACK.test(rest)
+  })
 }
 
 /** 说了要存、要改文件：和云端 lib/plugin-text-skill.ts 的 textSkillSaves 同一个意思。 */

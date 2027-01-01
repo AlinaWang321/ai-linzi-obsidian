@@ -390,6 +390,7 @@ import {
   mayCarryOwnPassage,
   namesCurrentNote,
   refusesCurrentNote,
+  withoutNoteParts,
   resolveCurrentNoteReference,
   keepStrongestSources,
   selectLockedConversationSource,
@@ -6446,14 +6447,23 @@ class ChatView extends ItemView {
       const recentCurrentNotePath = this.recentCurrentNotePath()
       const allUserContentSourceDenied = isAllUserContentSourceExplicitlyDenied(text)
       const plainlyDenied = allUserContentSourceDenied || isCurrentNoteSourceExplicitlyDenied(text)
-      const currentNoteSourceDenied = plainlyDenied || (Boolean(localSkill) && refusesCurrentNote(text))
+      // 经营周报、咨询闭环各有固定流程，会自己收集资料：下面几条新规则都不套用，和 0.7.133 完全一样。
+      const flexibleSkill = localSkill?.name !== CONSULTATION_WORKFLOW_SKILL_NAME && localSkill?.name !== WEEKLY_BUSINESS_DASHBOARD_SKILL_NAME
+        ? localSkill
+        : undefined
+      // 带着附件时也不套用：正式版没打开笔记会停下的话，现在不能把附件发出去。
+      const looserSource = Boolean(flexibleSkill) && atSend.attachmentPaths.length === 0 && imageAttachments.length === 0 &&
+        localSkillTurnPolicy?.output !== 'update-current-note'
+      const currentNoteSourceDenied = plainlyDenied || (looserSource && refusesCurrentNote(withoutNoteParts(text)))
+      // 要改的文字可能就贴在这句话里。
+      const seesPassage = !localSkill || looserSource
       // “处理当前笔记”按钮锁定的那一篇；用户在同一句里又说不用它时，以说的为准。
       const starterPath = currentNoteSourceDenied ? '' : atSend.starterPath
       const currentNoteReference = starterPath
         ? 'active'
         : currentNoteSourceDenied
           ? 'none'
-          : resolveCurrentNoteReference(text, Boolean(recentCurrentNotePath))
+          : resolveCurrentNoteReference(text, Boolean(recentCurrentNotePath), seesPassage)
       // 由 AI 自己决定读哪篇：普通文字对话只带文件标题，不预先带任何正文。
       // 直接改当前笔记、换配图、整篇覆盖、删除这几条已有专用确认流程的路不变。
       const aiReadsFiles = await this.plugin.aiReadsFiles(turnAbort.signal)
@@ -6516,13 +6526,13 @@ class ChatView extends ItemView {
         throw new Error(`《${sceneFileTitle(starterPath)}》已经移动、改名或是空白笔记，没有发送。请重新打开它再试。`)
       }
       // 要改的文字可能就贴在这句话里：交给 Skill 看，不拦下来，也不再按文件名去找别的笔记。
-      // 说的就是打开的那篇、只是又说了不用它：不带它就好，别改成按文件名去带另一份。
-      const onlyRefusesOpenNote = currentNoteSourceDenied && !plainlyDenied && (
-        Boolean(atSend.starterPath) || singleIllustrationIntent ||
-        resolveCurrentNoteReference(text, Boolean(recentCurrentNotePath)) !== 'none'
+      // 0.7.133 会带打开的那篇（没有就停下）的话，现在不带它也别改成按文件名去带另一份。
+      const wasAboutOpenNote = !plainlyDenied && (
+        Boolean(atSend.starterPath) || singleIllustrationIntent || localSkillTurnPolicy?.output === 'update-current-note' ||
+        resolveCurrentNoteReference(text, Boolean(recentCurrentNotePath), false) !== 'none'
       )
-      const passageInMessage = Boolean(localSkill) && !noteContext && !currentNoteSourceDenied && !singleIllustrationIntent &&
-        localSkillTurnPolicy?.output !== 'update-current-note' && mayCarryOwnPassage(text)
+      const passageInMessage = Boolean(localSkill) && seesPassage && !noteContext && !currentNoteSourceDenied && !singleIllustrationIntent &&
+        mayCarryOwnPassage(text)
       if (currentNoteRequested && !noteContext && !passageInMessage) {
         throw new Error('没有读取到目标笔记。请先点开要处理的笔记，再重新发送这条要求。')
       }
@@ -6536,8 +6546,7 @@ class ChatView extends ItemView {
         localSkill &&
         localSkillHasPrimaryInput &&
         !noteContext &&
-        !passageInMessage &&
-        !onlyRefusesOpenNote &&
+        !wasAboutOpenNote &&
         !allUserContentSourceDenied &&
         (
           !currentNoteSourceDenied ||
@@ -6656,8 +6665,7 @@ class ChatView extends ItemView {
           !consultationWorkflowTaskTurn &&
           !shouldSearchVaultBeyondCurrentNote(text) &&
           // 用着 Skill、又点名要别的笔记：交给能找笔记的流程，当前这篇照样带着。
-          // 经营周报一进那条流程就会自动带上近七天的笔记，不放开。
-          !(localSkill && localSkill.name !== WEEKLY_BUSINESS_DASHBOARD_SKILL_NAME && this.plugin.skillNotesCached() && pointsBeyondOpenNote(text, noteContext?.filename)) &&
+          !(flexibleSkill && this.plugin.skillNotesCached() && pointsBeyondOpenNote(text, noteContext?.filename)) &&
           (
             !localSkill ||
             (
@@ -6695,7 +6703,7 @@ class ChatView extends ItemView {
         context: undefined
         sources: VaultMessageSource[]
       } = { context: undefined, sources: [] }
-      const answersInChat = Boolean(localSkill) && this.plugin.skillNotesCached() &&
+      const answersInChat = Boolean(flexibleSkill) && this.plugin.skillNotesCached() &&
         localSkillTurnPolicy?.forceOrganize !== true &&
         (localSkillTurnPolicy?.output ?? localSkill?.output ?? 'chat') === 'chat' &&
         !asksToSave(`${pendingVaultQuestion?.question.goal ?? ''}\n${text}`)

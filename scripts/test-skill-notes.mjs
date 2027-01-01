@@ -145,7 +145,7 @@ for (const request of ['写涨价，打开的那个文档不需要', '写涨价�
   const { result, asked } = await run('参考涨价复盘，别看《涨价日记》', [{ queries: ['涨价'] }, { use: ['n1'] }])
   assert.deepEqual(asked[1].candidates.map((one) => [one.title, one.excerpt]), [['陪跑为什么涨价', '']])
   assert.equal(result.notes[0].text, vault['定价/陪跑为什么涨价.md'])
-  for (const request of ['参考我的涨价复盘，日记就不要带上了', '写涨价，《涨价日记》是我的私人内容', '写涨价，日记除外', '写涨价，除了日记别的都能用']) {
+  for (const request of ['参考涨价复盘，不允许看涨价那份日记', '写涨价，《涨价日记》千万不要动', '写涨价，日记不能外传', '参考我的涨价复盘，日记就不要带上了', '写涨价，《涨价日记》是我的私人内容', '写涨价，日记除外', '写涨价，除了日记别的都能用']) {
     const one = await run(request, [{ queries: ['涨价'] }, {}]); assert.ok(one.asked[1].candidates.every((item) => item.excerpt === ''), request)
   }
   const open = await run('写涨价，别看涨价日记', [{}], { current: { path: '日记/涨价日记.md', title: '涨价日记', text: '涨价这件事我很怕' } })
@@ -154,6 +154,14 @@ for (const request of ['写涨价，打开的那个文档不需要', '写涨价�
   assert.equal(only.result.notes[0]?.path, '定价/陪跑为什么涨价.md', '只许看这一篇，不能反过来拦掉它')
   delete vault['日记/涨价日记.md']
 }
+{
+  vault['日记/涨价日记.md'] = '涨价这件事我很怕'
+  for (const said of ['不允许看', '不能用', '严禁参考', '不希望你看']) {
+    const { asked } = await run(`参考涨价复盘，${said}《涨价日记》`, [{ queries: ['涨价'] }, {}]); assert.ok(!asked[1].candidates.some((one) => one.title === '涨价日记'), said)
+  }
+  delete vault['日记/涨价日记.md']
+}
+assert.notEqual(openNoteStance('把当前笔记写成公众号，不要用这篇文章的原标题'), 'refuse'); assert.equal(openNoteStance('不要用这篇文章的内容，写涨价'), 'refuse')
 for (const text of ['写一篇为什么我不做训练营了', '结合我以前写过的内容，写一篇为什么别海投', '写得不要太官方，参考我的复盘', '别人都说要涨价，结合我的复盘写', '我不看好海投，参考我的口播写']) assert.ok(!holdsSomethingBack(text), text)
 // 点过 × 的：不发片段；半路才点的，已经读到的也拿掉
 {
