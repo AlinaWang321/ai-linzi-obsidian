@@ -6455,16 +6455,18 @@ class ChatView extends ItemView {
         : undefined
       // 带着附件时也不套用：正式版没打开笔记会停下的话，现在不能把附件发出去。
       const looserSource = Boolean(flexibleSkill) && atSend.nothingAttached && localSkillTurnPolicy?.output !== 'update-current-note'
-      const currentNoteSourceDenied = plainlyDenied || (looserSource && refusesCurrentNote(withoutNoteParts(text)))
-      // 要改的文字可能就贴在这句话里。
-      const seesPassage = atSend.nothingAttached && (!localSkill || looserSource)
+      const currentNoteSourceDenied = plainlyDenied || (looserSource && (
+        refusesCurrentNote(withoutNoteParts(text)) ||
+        // “继续改这篇，不要读《客户名单》”：此刻打开的正是客户名单，就不带。
+        (!recentCurrentNotePath && Boolean(atSend.currentPath) && refusesNamedFile(text, atSend.currentPath ?? ''))
+      ))
       // “处理当前笔记”按钮锁定的那一篇；用户在同一句里又说不用它时，以说的为准。
       const starterPath = currentNoteSourceDenied ? '' : atSend.starterPath
       const currentNoteReference = starterPath
         ? 'active'
         : currentNoteSourceDenied
           ? 'none'
-          : resolveCurrentNoteReference(text, Boolean(recentCurrentNotePath), seesPassage)
+          : resolveCurrentNoteReference(text, Boolean(recentCurrentNotePath))
       // 由 AI 自己决定读哪篇：普通文字对话只带文件标题，不预先带任何正文。
       // 直接改当前笔记、换配图、整篇覆盖、删除这几条已有专用确认流程的路不变。
       const aiReadsFiles = await this.plugin.aiReadsFiles(turnAbort.signal)
@@ -6526,13 +6528,14 @@ class ChatView extends ItemView {
       if (starterPath && currentNoteRequested && !noteContext) {
         throw new Error(`《${sceneFileTitle(starterPath)}》已经移动、改名或是空白笔记，没有发送。请重新打开它再试。`)
       }
-      // 要改的文字可能就贴在这句话里：交给 Skill 看，不拦下来，也不再按文件名去找别的笔记。
+      // 一篇都没打开，要改的文字可能就贴在这句话里：交给 Skill 看，不拦下来，也不再按文件名去找别的笔记。
+      // 打开着笔记时照旧带上那篇：不带就没记住是哪一篇，下一轮“继续改这篇”会跟到后来打开的笔记上。
       // 0.7.133 会带打开的那篇（没有就停下）的话，现在不带它也别改成按文件名去带另一份。
       const wasAboutOpenNote = !plainlyDenied && (
         Boolean(atSend.starterPath) || singleIllustrationIntent || localSkillTurnPolicy?.output === 'update-current-note' ||
-        resolveCurrentNoteReference(text, Boolean(recentCurrentNotePath), false) !== 'none'
+        resolveCurrentNoteReference(text, Boolean(recentCurrentNotePath)) !== 'none'
       )
-      const passageInMessage = Boolean(localSkill) && seesPassage && !noteContext && !currentNoteSourceDenied && !singleIllustrationIntent &&
+      const passageInMessage = looserSource && !noteContext && !currentNoteSourceDenied && !singleIllustrationIntent &&
         mayCarryOwnPassage(text)
       if (currentNoteRequested && !noteContext && !passageInMessage) {
         throw new Error('没有读取到目标笔记。请先点开要处理的笔记，再重新发送这条要求。')

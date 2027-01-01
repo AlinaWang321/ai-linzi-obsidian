@@ -5,21 +5,8 @@
  * 打开的内容，或正在继续上一轮已经读取过的当前笔记任务，才读取单篇正文。
  */
 
-const THIS_NOTE =
-  /(?:当前|这篇|这份|这个|正在打开的|刚打开的|我打开的|屏幕上的).{0,8}(?:笔记|文档|文件|文章|逐字稿|稿子|内容|记录|会议|周报|日报|复盘)/u
-
-/**
- * “润色这段，参考我写过的口播：「……」”：要改的文字就在这句话里，不是打开的那篇。
- * 只认引号紧跟着“这段”，或中间只隔一句“参考/结合……”的；
- * “这段开头换成「……」”“改这段，保留原句：「……」”改的还是打开的那篇，不算。
- */
-const PASTED_PASSAGE =
-  /这段(?:话|文字|内容)?(?:(?!换成|改成|改为|写成|替换|加上|插入|补上|删掉|保留|留下|开头|结尾)[^,。;:"“「『]){0,12}(?:,(?:参考|结合|根据|基于|按|照)[^,。;:"“「『]{0,30}[:,]|[:,]?)["“「『][^"”」』]{8}/u
-
-/** “这段”说的是用户自己贴在这句话里的文字。文字要先去掉空白、转成半角标点。 */
-function meansPastedPassage(normalized: string): boolean {
-  return !THIS_NOTE.test(normalized) && !normalized.includes('打开') && PASTED_PASSAGE.test(normalized)
-}
+const EXPLICIT_CURRENT_NOTE =
+  /(?:(?:当前|这篇|这份|这个|正在打开的|刚打开的|我打开的|屏幕上的).{0,8}(?:笔记|文档|文件|文章|逐字稿|稿子|内容|记录|会议|周报|日报|复盘)|这段(?:文字|内容)?)/u
 
 const CURRENT_NOTE_ACTION =
   /(?:读|读取|看看|查看|分析|总结|整理|提炼|检查|评价|诊断|建议|判断|回答|规划|设计|生成|变成|转成|转换(?:成|为)|做|写|修改|改写|润色|续写|翻译|压缩|扩写|优化|排版|配图|处理|覆盖|替换全文|整篇替换|写回|更新到|更新进|删除|删掉|移入回收站|移入废纸篓)/u
@@ -142,17 +129,8 @@ export function isExplicitCurrentNoteIntent(text: string): boolean {
     isAllUserContentSourceExplicitlyDenied(normalized) ||
     isCurrentNoteSourceExplicitlyDenied(normalized)
   ) return false
-  if (!THIS_NOTE.test(normalized) && !normalized.includes('这段')) return false
+  if (!EXPLICIT_CURRENT_NOTE.test(normalized)) return false
   return CURRENT_NOTE_ACTION.test(normalized)
-}
-
-/**
- * 只说了“这段”，冒号、引号或换行后面还跟着一些字：可能是自己贴的。打开着笔记时照旧带上那篇；
- * 一篇都没打开时不该报“请先点开笔记”，也不按话里出现的文件名去找别的笔记，交给 AI 看这句话本身。
- */
-export function mayCarryOwnPassage(text: string): boolean {
-  const normalized = text.normalize('NFKC').replace(/\s+/g, '')
-  return meansPastedPassage(normalized) || (!THIS_NOTE.test(normalized) && /这段[^]{0,60}?[:：“「『"\n][^]{20}/u.test(text))
 }
 
 /** 明确拒绝读取当前打开/上文锁定的那篇材料。 */
@@ -175,7 +153,6 @@ export function shouldUseCurrentNote(text: string, continuingCurrentNoteTask = f
     isAllUserContentSourceExplicitlyDenied(normalized) ||
     isCurrentNoteSourceExplicitlyDenied(normalized)
   ) return false
-  if (!continuingCurrentNoteTask && meansPastedPassage(normalized)) return false
   if (isExplicitCurrentNoteIntent(normalized)) return true
   return continuingCurrentNoteTask && CONTINUING_CURRENT_NOTE.test(normalized)
 }
@@ -189,16 +166,12 @@ export function shouldUseCurrentNote(text: string, continuingCurrentNoteTask = f
 export function resolveCurrentNoteReference(
   text: string,
   hasLockedContext: boolean,
-  /** 填 false 就不管话里有没有贴文字，判断和 0.7.133 完全一样。 */
-  seesPassage = true,
 ): CurrentNoteReference {
   const normalized = text.normalize('NFKC').replace(/\s+/g, '')
   if (
     isAllUserContentSourceExplicitlyDenied(normalized) ||
     isCurrentNoteSourceExplicitlyDenied(normalized)
   ) return 'none'
-  // 已经锁定一篇时照旧跟着那一篇：“继续改这段：「……」”不能丢掉它，去读此刻打开的别的笔记。
-  if (seesPassage && !hasLockedContext && meansPastedPassage(normalized)) return 'none'
   if (isExplicitCurrentNoteIntent(normalized)) {
     if (ACTIVE_CURRENT_NOTE_REFERENCE.test(normalized)) return 'active'
     return hasLockedContext ? 'locked' : 'active'
@@ -233,13 +206,6 @@ export function refusesCurrentNote(text: string): boolean {
   return REFUSES_CURRENT_NOTE.test(text.normalize('NFKC').replace(/\s+/g, ''))
 }
 
-const NOTE_PART = /(?:(?:当前|打开的|这[篇份个])?(?:笔记|文档|文件|文章|逐字稿|稿子|内容|记录|会议|周报|日报|复盘|这段)|这[篇份])(?:的|里|中)(?:原|旧|小|大|副)?(?:标题|题目|开头|结尾|语气|口吻|风格|格式|结构|排版|观点|说法|名字|配图|图片)/gu
-
-/** “不要用这篇文章的原标题”说的是标题，不是整篇：判断要不要用那篇之前先拿掉这种说法。 */
-export function withoutNoteParts(text: string): string {
-  return text.normalize('NFKC').replace(/\s+/g, '').replace(NOTE_PART, '')
-}
-
 /**
  * 明确点名“当前这篇笔记”。“这段文字”和贴了一大段内容的消息不算：那多半是
  * 在说用户自己贴的文字，交给 AI 结合手边文件清单判断。
@@ -247,4 +213,26 @@ export function withoutNoteParts(text: string): string {
 export function namesCurrentNote(text: string): boolean {
   const normalized = text.normalize('NFKC').replace(/\s+/g, '')
   return normalized.length <= PASTED_TEXT_MIN_CHARS && NOTE_OBJECT.test(normalized)
+}
+
+/** “润色这段，参考我写过的口播：「……」”：引号紧跟着“这段”，或中间只隔一句“参考/结合……”。 */
+const PASTED_PASSAGE =
+  /这段(?:话|文字|内容)?(?:(?!换成|改成|改为|写成|替换|加上|插入|补上|删掉|保留|留下|开头|结尾)[^,。;:"“「『]){0,12}(?:,(?:参考|结合|根据|基于|按|照)[^,。;:"“「『]{0,30}[:,]|[:,]?)["“「『][^"”」』]{8}/u
+
+/**
+ * 要改的文字可能就贴在这句话里（后面跟着引号、冒号或换行，再有一些字）。
+ * 只在一篇笔记都没打开时用：不该报“请先点开笔记”，也不按话里出现的文件名去找别的笔记，交给 AI 看这句话本身。
+ */
+export function mayCarryOwnPassage(text: string): boolean {
+  const normalized = text.normalize('NFKC').replace(/\s+/g, '')
+  return !NOTE_OBJECT.test(normalized) && (
+    (!normalized.includes('打开') && PASTED_PASSAGE.test(normalized)) || /这段[^]{0,60}?[:：“「『"\n][^]{20}/u.test(text)
+  )
+}
+
+const NOTE_PART = /(?:(?:当前|打开的|这[篇份个])?(?:笔记|文档|文件|文章|逐字稿|稿子|内容|记录|会议|周报|日报|复盘|这段)|这[篇份])(?:的|里|中)(?:原|旧|小|大|副)?(?:标题|题目|开头|结尾|语气|口吻|风格|格式|结构|排版|观点|说法|名字|配图|图片)/gu
+
+/** “不要用这篇文章的原标题”说的是标题，不是整篇：判断要不要用那篇之前先拿掉这种说法。 */
+export function withoutNoteParts(text: string): string {
+  return text.normalize('NFKC').replace(/\s+/g, '').replace(NOTE_PART, '')
 }

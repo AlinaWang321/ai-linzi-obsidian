@@ -56,20 +56,9 @@ for (const text of [
   assert.equal(core.resolveCurrentNoteReference(text, true), 'none', text)
 }
 
-// “这段”：文字就贴在这句话里的，不用去读打开的那篇，更不能因为没打开笔记就报错（2027-01-01 正式站测出来的）。
-for (const text of [
-  '用润色技能改这段，参考我以前写过的口播：「很多人呢找工作就是一天投几十份这样子其实没有什么用处」',
-  '润色这段话「我们这边后续的话会尽快的去给您进行一个安排」',
-  '把这段文字改通顺：\n“这个岗位呢要求是挺高的但是我觉得我还是可以的”',
-]) {
-  assert.equal(core.shouldUseCurrentNote(text, false), false, text)
-  assert.equal(core.resolveCurrentNoteReference(text, false), 'none', text)
-  // 已经在处理某一篇时照旧跟着那一篇，不能丢掉它、改读此刻打开的别的笔记。
-  assert.equal(core.resolveCurrentNoteReference(text, true), 'locked', text)
-}
-assert.equal(core.resolveCurrentNoteReference('用润色技能继续改这段：『每天只做一件最重要的事情』，不要读《日记.md》', true), 'locked')
-assert.equal(core.resolveCurrentNoteReference('润色当前打开的这段：「每天只做一件最重要的事情就够了」', false), 'active')
-for (const text of ['润色这段', '把这段改写得短一点', '修改这段，开头换成「今天下雨，一个老客户来看我」', '改写这段：语气口语一点', '把「为什么不做训练营这一节」这段压缩一下', '润色这篇文章，结尾这段改成：「今天就去做一件小事，别等」', '用润色技能改写这段，参考「每天只做一件最重要的事」的句式', '用润色技能改写这段，保留原句：「这不是我第一次失败」', '用润色技能改写这段，要求：语气自然一些，尽量用短句，保留原有的人名和数字，结尾给读者一个具体建议。']) {
+// “这段：「……」”贴了文字，来源判断也和 0.7.133 一样：打开着笔记就带上、记住是那一篇。
+// 试过不带，下一轮“继续改这篇文章”会跟到后来打开的别的笔记上（2027-01-01）。
+for (const text of ['润色这段话「我们这边后续的话会尽快的去给您进行一个安排」', '润色这段', '润色这篇文章']) {
   assert.equal(core.resolveCurrentNoteReference(text, false), 'active', text)
   assert.equal(core.resolveCurrentNoteReference(text, true), 'locked', text)
 }

@@ -1092,7 +1092,6 @@ assert.match(mainSource, /if \(refusesNamedFile\(question, resolution\.path\)\) 
 // 正式版不会带出去的正文，新规则也不能带：经营周报不放开；只是说不用打开的那篇时，不改成按文件名找另一份。
 assert.match(mainSource, /!\(flexibleSkill && this\.plugin\.skillNotesCached\(\) && pointsBeyondOpenNote/)
 assert.match(mainSource, /const looserSource = Boolean\(flexibleSkill\) && atSend\.nothingAttached && localSkillTurnPolicy\?\.output !== 'update-current-note'/)
-assert.match(mainSource, /const seesPassage = atSend\.nothingAttached && \(!localSkill \|\| looserSource\)/)
 assert.match(mainSource, /nothingAttached: this\.authorizedContentPaths\.length === 0 && this\.uploadedSpreadsheetAttachments\.length === 0 &&\s*!this\.longDocumentPath && imageAttachments\.length === 0/)
 assert.match(mainSource, /!noteContext &&\s*!wasAboutOpenNote &&\s*!allUserContentSourceDenied/)
 assert.match(mainSource, /localSkillHasPrimaryInput \|\| skillUpdaterTurn\s*\? undefined\s*:\s*await this\.authorizedContentContext/)
@@ -1246,7 +1245,7 @@ assert.match(
 )
 assert.match(
   runSendTurnSource,
-  /Boolean\(localSkill\) && seesPassage && !noteContext && !currentNoteSourceDenied && !singleIllustrationIntent &&\s*mayCarryOwnPassage\(text\)\s*if \(currentNoteRequested && !noteContext && !passageInMessage\) \{\s*throw new Error\('没有读取到目标笔记/,
+  /const passageInMessage = looserSource && !noteContext && !currentNoteSourceDenied && !singleIllustrationIntent &&\s*mayCarryOwnPassage\(text\)\s*if \(currentNoteRequested && !noteContext && !passageInMessage\) \{\s*throw new Error\('没有读取到目标笔记/,
   '只有本轮真正要求当前笔记时，才能触发 Markdown 标签页门禁',
 )
 assert.match(
