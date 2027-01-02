@@ -231,6 +231,8 @@ export type LocalSkillScopedInputResolution =
 
 const NOT_READ = '(?:不要|(?<![特分个级类区识告])别|不用|不必|无需|不需要|不许|不准|不允许|不可以?|不能|不得|不该|不想让你|不希望你|禁止|严禁|勿)(?:再|去)?(?:读取?|查?看|翻|打开|参考|引用|使用|用|带上|发给|传给)(?!错|漏|成)'
 const REFUSED_BEFORE = new RegExp(`${NOT_READ}(?:我|你|的|那|这|[篇份个]|文件|笔记|[《「『"“\\s])*(?:[^\\s,，。;；!！?？]*/)?$`, 'u')
+// “不要读甲.md 和乙.md”里的乙：中间只隔着别的名字和“和、跟、或”。
+const REFUSED_LIST = new RegExp(`${NOT_READ}(?:我|你|的|那|这|[篇份个]|文件|笔记|[《「『"“\\s])*(?:[^,，。;；!！?？、\\n]{1,60}?(?:、|和|跟|与|及|或者?|还有)\\s*(?:[《「『"“])?){1,8}(?:[^\\s,，。;；!！?？]*/)?$`, 'u')
 // 说完就停才算不要这一份；“草稿.md 不要用原来的标题”“不要用草稿.md 的标题”说的是标题，那份照样要处理。
 const NAME_END = '(?:\\.[a-z]{2,4})?[》」』"”]*(?:这|那)?[篇份个]?(?:文件|笔记|文档)?'
 const STOPS = '(?:$|[,，。;；!！?？、…\\n)）])'
@@ -240,13 +242,49 @@ const REFUSED_AFTER = new RegExp(`^${NAME_END}\\s?(?:你|ai|也|都|就|先|请|
 /**
  * 按文件名找到输入以后再核一遍：“不要读日记.md”“日记.md 也不要读”里的那一份不能发出去。
  * 只用来拦，不改前面怎么找，所以只会少发、不会换成另一份；每一处提到它都说了不要读才拦。
+ * 给了 others（库里的文件）时，写的其实是另一份更长的名字、或只是文件夹名的那几处不算提到它，
+ * 但话本身已经说了不要读的那一处一定算（“别看电影.md”，哪怕库里另有一份《看电影》）。
  */
-export function refusesNamedFile(question: string, path: string): boolean {
-  const said = question.normalize('NFKC').toLocaleLowerCase()
-  const stem = withoutExtension(path.split('/').pop() ?? '').normalize('NFKC').toLocaleLowerCase()
+export function refusesNamedFile(question: string, path: string, others?: string[]): boolean {
+  const plain = (value: string) => value.normalize('NFKC').toLocaleLowerCase()
+  const said = plain(question)
+  const stem = plain(withoutExtension(path.split('/').pop() ?? ''))
   const parts = stem ? said.split(stem) : []
-  return parts.length > 1 && parts.length < 20 && parts.slice(1).every((after, index) =>
-    (REFUSED_BEFORE.test(parts[index].slice(-60)) && REFUSED_WHOLE.test(after.slice(0, 30))) || (!/除(?:了|开|去)?[^,。;!?\n]{0,12}$/u.test(parts[index]) && REFUSED_AFTER.test(after.slice(0, 30))))
+  if (parts.length < 2 || parts.length >= 20) return false
+  const longer = others ? longerNames(stem, plain(withoutExtension(path)), others.map((one) => plain(withoutExtension(one)))) : []
+  let at = 0
+  let refused = false
+  for (const [index, after] of parts.slice(1).entries()) {
+    const start = at + parts[index].length
+    at = start + stem.length
+    const before = [parts[index].slice(-60), ...(others ? [said.slice(Math.max(0, start - 160), start)] : [])]
+    if (
+      (before.some((one, which) => REFUSED_BEFORE.test(one) || (which === 1 && REFUSED_LIST.test(one))) && REFUSED_WHOLE.test(after.slice(0, 30))) ||
+      (!/除(?:了|开|去)?[^,。;!?\n]{0,12}$/u.test(parts[index]) && REFUSED_AFTER.test(after.slice(0, 30)))
+    ) { refused = true; continue }
+    if (others && (said[at] === '/' || longer.some(({ name, from }) => said.startsWith(name, start - from) && start >= from))) continue
+    return false
+  }
+  return refused
+}
+
+/** 库里比它长、又包着它的名字（带文件夹的写法也算），以及它在里面的位置。 */
+function longerNames(stem: string, own: string, others: string[]): { name: string; from: number }[] {
+  const names = new Set<string>()
+  for (const other of others) {
+    if (other === own || !other.includes(stem)) continue
+    const segments = other.split('/')
+    if (!segments[segments.length - 1].includes(stem)) continue
+    for (let index = segments.length - 1; index >= 0; index -= 1) {
+      const name = segments.slice(index).join('/')
+      if (name !== stem && own !== name && !own.endsWith(`/${name}`)) names.add(name)
+    }
+  }
+  const found: { name: string; from: number }[] = []
+  for (const name of names) {
+    for (let from = name.indexOf(stem); from >= 0; from = name.indexOf(stem, from + 1)) found.push({ name, from })
+  }
+  return found
 }
 
 export function localSkillQuestionNamesInputFile(question: string): boolean {

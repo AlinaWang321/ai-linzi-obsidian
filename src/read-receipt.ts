@@ -38,7 +38,7 @@ interface Coverage {
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   Boolean(value && typeof value === 'object' && !Array.isArray(value))
 
-function mergeRanges(ranges: [number, number][]): [number, number][] {
+export function mergeRanges(ranges: [number, number][]): [number, number][] {
   const merged: [number, number][] = []
   for (const [start, end] of [...ranges].sort((a, b) => a[0] - b[0] || a[1] - b[1])) {
     const last = merged.at(-1)
@@ -174,9 +174,12 @@ export class ReadLedger {
     return this.searches.size > 0
   }
 
+  /** 整篇都在 AI 手里：随消息带上的全文，或从头到尾读完。文件比本机能读的更长时，读到头也不算。 */
   isFullyRead(path: string): boolean {
-    const item = this.reads.get(normalizeScenePath(path))
-    if (!item || item.empty) return false
+    const key = normalizeScenePath(path)
+    if (this.inline.get(key)?.full) return true
+    const item = this.reads.get(key)
+    if (!item || item.empty || item.sourceTruncated) return false
     const first = mergeRanges(item.ranges)[0]
     return Boolean(first && first[0] === 0 && first[1] >= item.total)
   }

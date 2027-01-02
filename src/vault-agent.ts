@@ -27,6 +27,7 @@ import {
   replaceNoteBody,
   splitFrontmatter,
 } from './note-patch'
+import { keepNoteBackup, type NoteBackup, type NoteBackupStore } from './note-backup-store'
 import { validateMarkdownAgainstTemplate } from './skill-template'
 import {
   ARTIFACT_MAX_CONTENT_CHARS,
@@ -91,7 +92,15 @@ export interface VaultActionRecord {
   updatedNotes?: string[]
   /** 本机渲染的新文件只记录路径，二进制内容绝不进入 data.json。 */
   createdArtifacts?: string[]
+  /** 改之前的原样已经留在本机，可以一键撤回；正文不在这里。 */
+  backedUp?: boolean
+  /** 已经动手、还没改完；正常结束就去掉。重开后还在，说明上次改到一半断了。 */
+  pending?: true
   undoneAt?: number
+  /** 改的正文已经撤回；和移动/重命名的撤销（undoneAt）分开记。 */
+  writesUndoneAt?: number
+  /** 撤回时没动的几篇：后来又改过，或者已经移走、删掉。 */
+  undoKept?: { path: string; reason: 'changed' | 'missing' }[]
 }
 
 function clampInt(value: unknown, fallback: number, min: number, max: number): number {
@@ -125,6 +134,10 @@ function outputJson(value: unknown, maxChars = TOOL_OUTPUT_MAX_CHARS): string {
   return JSON.stringify({ truncated: true, error: '这批结果过大，请降低 maxEntries / maxChars 后继续；当前结果未完整返回' })
 }
 
+/** 比名字时不分大小写、不分文字的存法：这些在 Mac 和 Windows 上指的是同一个文件。 */
+const nameKey = (path: string) => path.normalize('NFC').toLocaleLowerCase()
+const sameName = (one: string, other: string) => nameKey(one) === nameKey(other)
+
 function fileExtension(path: string): string {
   const basename = path.split('/').at(-1) ?? ''
   const dot = basename.lastIndexOf('.')
@@ -154,7 +167,20 @@ function matchFoldersByName(root: TFolder, query: string, loose = false): TFolde
   return hits
 }
 
+/** 先留原样再写。 */
+export interface SafeWrite {
+  backups: NoteBackupStore
+  /** 用户点确认时看到的原文；现在的内容和它不一样就停下。 */
+  shown?: ReadonlyMap<string, string>
+  /** 原样留好、还没动手时先记一笔，改到一半断电也找得到撤回。 */
+  started?: (record: VaultActionRecord) => Promise<void>
+}
+
 export class LocalVaultAgent {
+  /** 这次打开期间已经撤回来的那几篇。 */
+  private readonly undoneNotes = new Set<string>()
+  /** 这次打开期间改过哪些文件：撤回前认一认，路径上现在是不是还是那一份。 */
+  private readonly changedFiles = new Map<string, TFile>()
   /**
    * 最近文档分页必须基于同一份路径快照。否则翻页期间 Obsidian 自动保存一篇笔记，
    * mtime 排序就会变化，offset 会静默跳过或重复文件。快照只驻本机内存，十分钟过期。
@@ -190,7 +216,8 @@ export class LocalVaultAgent {
     private readonly wikiRoot: () => string = () => '02_Wiki',
   ) {}
 
-  private resolvePlanPaths(plan: VaultOrganizePlan): VaultOrganizePlan {
+  resolvePlanPaths(plan: VaultOrganizePlan): VaultOrganizePlan {
+    if (plan.exact) return plan
     return resolveVaultPlanPaths(plan, {
       outputRoot: this.outputRoot(),
       rawRoot: this.rawRoot(),
@@ -316,6 +343,7 @@ export class LocalVaultAgent {
     let text: string
     let total: number
     let sourceTruncated = false
+    options.access?.reading?.(file.path, call.id)
     try {
       if (item.extension.toLocaleLowerCase() === 'md') {
         const raw = await this.app.vault.cachedRead(item)
@@ -425,10 +453,82 @@ export class LocalVaultAgent {
     }
   }
 
+  /**
+   * 只新建笔记的方案（可以带着放这些笔记的文件夹）：不会碰到用户已有的任何东西，可以直接存。
+   * 混进改写、移动、删除、成品或单独建文件夹的，一律照旧先问。
+   */
+  isNewNotesOnly(plan: VaultOrganizePlan): boolean {
+    plan = this.resolvePlanPaths(plan)
+    const notes = plan.operations.filter((operation) => operation.type === 'create_note')
+    return notes.length > 0 && plan.operations.every((operation) =>
+      operation.type === 'create_note' ||
+      (operation.type === 'create_folder' && notes.some((note) => note.path.startsWith(`${operation.path}/`))))
+  }
+
+  /** 已经有的文件夹按它真实的写法走；Mac 和 Windows 上“Notes”和“notes”是同一个。 */
+  private existingFolderCase(path: string): string {
+    let folder: TFolder | undefined = this.app.vault.getRoot()
+    const real: string[] = []
+    for (const segment of path.split('/').filter(Boolean)) {
+      const match: TFolder | undefined = folder?.children.find((child): child is TFolder => child instanceof TFolder && child.name === segment) ??
+        folder?.children.find((child): child is TFolder => child instanceof TFolder && sameName(child.name, segment))
+      real.push(match?.name ?? segment)
+      folder = match
+    }
+    return real.join('/')
+  }
+
+  /** 名字被占了就往后加 _2、_3：绝不盖掉已有的，也不和同一份方案里的另一篇撞上。 */
+  withFreeNames(plan: VaultOrganizePlan): VaultOrganizePlan {
+    plan = this.resolvePlanPaths(plan)
+    const taken = new Set<string>()
+    const operations: VaultOrganizePlan['operations'] = []
+    for (const operation of plan.operations) {
+      if (operation.type === 'create_folder') {
+        operations.push({ ...operation, path: this.existingFolderCase(operation.path) })
+        continue
+      }
+      if (operation.type !== 'create_note') { operations.push(operation); continue }
+      const at = operation.path.lastIndexOf('/')
+      const folder = this.existingFolderCase(operation.path.slice(0, Math.max(0, at)))
+      const name = operation.path.slice(at + 1).replace(/\.md$/iu, '')
+      const siblings = folder ? this.app.vault.getAbstractFileByPath(folder) : this.app.vault.getRoot()
+      let path = ''
+      for (let index = 1; index <= 200; index += 1) {
+        const candidate = `${folder ? `${folder}/` : ''}${name}${index > 1 ? `_${index}` : ''}.md`
+        const key = nameKey(candidate)
+        const used = taken.has(key) ||
+          (siblings instanceof TFolder && siblings.children.some((child) => nameKey(child.path) === key))
+        if (!used) { path = candidate; taken.add(key); break }
+      }
+      if (!path) throw new Error(`「${name}」同名的太多了，请换个标题再存`)
+      operations.push({ ...operation, path })
+    }
+    return { ...plan, operations }
+  }
+
+  /** 确认前给用户看的对比：按文件现在的内容算，不用 AI 说的。 */
+  async previewWrites(plan: VaultOrganizePlan, access?: VaultReadAccess): Promise<{ path: string; before: string; after: string }[]> {
+    plan = this.resolvePlanPaths(plan)
+    const previews: { path: string; before: string; after: string }[] = []
+    for (const operation of plan.operations) {
+      if (operation.type !== 'append_note' && operation.type !== 'replace_note' && operation.type !== 'update_note') continue
+      // 一篇一篇比的时候也可能刚点了 ×。
+      if (access?.isDenied(operation.path)) throw new Error(EXCLUDED_FILE_TOOL_MESSAGE)
+      const file = this.app.vault.getAbstractFileByPath(operation.path)
+      if (!(file instanceof TFile)) throw new Error(`目标笔记不存在：${operation.path}`)
+      const before = await this.app.vault.read(file)
+      previews.push({ path: operation.path, before, after: await this.previewNoteWrite(operation, before) })
+    }
+    return previews
+  }
+
   private async previewNoteWrite(
     operation: Extract<VaultOrganizePlan['operations'][number], {
       type: 'create_note' | 'append_note' | 'replace_note' | 'update_note'
     }>,
+    /** 已经读到手的原文；不给就自己读。 */
+    original?: string,
   ): Promise<string> {
     if (operation.type === 'create_note') {
       if (this.app.vault.getAbstractFileByPath(operation.path)) {
@@ -439,7 +539,7 @@ export class LocalVaultAgent {
     }
     const file = this.app.vault.getAbstractFileByPath(operation.path)
     if (!(file instanceof TFile)) throw new Error(`目标笔记不存在：${operation.path}`)
-    const content = await this.app.vault.cachedRead(file)
+    const content = original ?? await this.app.vault.cachedRead(file)
     const next = operation.type === 'append_note'
       ? appendNoteContent(content, operation.content)
       : operation.type === 'replace_note'
@@ -1126,6 +1226,8 @@ export class LocalVaultAgent {
       // 单次上传仍受 READ_NOTE_MAX_CHARS 限制，不会把整份长文一次提交给模型。
       const offset = clampInt(call.arguments.offset, 0, 0, 8_000_000)
       const maxChars = clampInt(call.arguments.maxChars, 12_000, 500, READ_NOTE_MAX_CHARS)
+      // 先记下读的是哪一版：一次读好几篇时，读后面那篇的工夫前面那篇可能又被改了。
+      access?.reading?.(path, call.id)
       const result = await this.search.readPath(path, { offset, maxChars })
       if (denied(path)) throw new Error(EXCLUDED_FILE_TOOL_MESSAGE)
       this.recordSkillVaultRead(path, skillContext)
@@ -1182,8 +1284,11 @@ export class LocalVaultAgent {
   async applyPlan(
     plan: VaultOrganizePlan,
     writeSnapshots: VaultWriteSnapshot[] = [],
+    /** 给了就先留一份原样再改，写入时逐字核对内容没变过；没给时和以前一样。 */
+    safe?: SafeWrite,
   ): Promise<VaultActionRecord> {
     plan = this.resolvePlanPaths(plan)
+    const actionId = `vault-action-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
     const trashOps = plan.operations.filter(
       (operation): operation is Extract<(typeof plan.operations)[number], { type: 'trash_note' }> =>
         operation.type === 'trash_note',
@@ -1270,7 +1375,7 @@ export class LocalVaultAgent {
         if (trashed.length > 0) this.search.clear()
       }
       return {
-        id: `vault-action-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        id: actionId,
         createdAt: Date.now(),
         planTitle: plan.title,
         moves: [],
@@ -1370,6 +1475,8 @@ export class LocalVaultAgent {
 
     const completedMoves: { from: string; to: string }[] = []
     const createdNotes: string[] = []
+    const createdFiles = new Map<string, TFile>()
+    const updatedFiles = new Map<string, TFile>()
     const updatedNotes: string[] = []
     const createdArtifacts: string[] = []
     const originalWriteContent = new Map<string, string>()
@@ -1378,9 +1485,37 @@ export class LocalVaultAgent {
       if (operation.type !== 'create_note') {
         const file = this.app.vault.getAbstractFileByPath(operation.path)
         if (!(file instanceof TFile)) throw new Error(`没有找到要写入的笔记：${operation.path}`)
-        originalWriteContent.set(operation.path, await this.app.vault.cachedRead(file))
+        const original = safe ? await this.app.vault.read(file) : await this.app.vault.cachedRead(file)
+        const shown = safe?.shown?.get(operation.path)
+        if (safe?.shown && shown === undefined) throw new Error(`还没给你看过《${operation.path}》改了哪里，所以没有改它`)
+        if (shown !== undefined && shown !== original) {
+          throw new Error(`目标笔记在确认前已经变化，已停止写入：${operation.path}`)
+        }
+        originalWriteContent.set(operation.path, original)
       }
-      preparedWriteContent.set(operation.path, await this.previewNoteWrite(operation))
+      preparedWriteContent.set(operation.path, await this.previewNoteWrite(operation, originalWriteContent.get(operation.path)))
+    }
+    // 留不下原样就一个字都不改。
+    const originals = [...originalWriteContent].map(([path, before]) => ({ path, before, after: preparedWriteContent.get(path) ?? '' }))
+    const backup: NoteBackup = { id: actionId, createdAt: Date.now(), items: originals }
+    /** 动手之前记下轮到哪一篇，没写成、退回去了就划掉；重开以后撤回也只认记着的这几篇。 */
+    const reach = async (path: string, reached: boolean) => {
+      const item = safe && backup.items.find((one) => one.path === path)
+      if (!item) return
+      item.reached = reached
+      await safe.backups.put(backup)
+    }
+    if (safe && originals.length > 0) {
+      try {
+        await keepNoteBackup(safe.backups, backup)
+      } catch (error) {
+        throw new Error(`改之前的原样没能留在这台电脑上，所以没有改你的笔记（${error instanceof Error ? error.message : String(error)}）`)
+      }
+      // 先记下“正在改这几篇”再动手：改到一半断电，重开后还找得到撤回。
+      await safe.started?.({
+        id: actionId, createdAt: Date.now(), planTitle: plan.title, moves: [], createdFolders: [],
+        updatedNotes: originals.map((item) => item.path), backedUp: true, pending: true,
+      })
     }
     try {
       for (const operation of createOps) await ensureFolder(operation.path)
@@ -1414,7 +1549,7 @@ export class LocalVaultAgent {
         const next = preparedWriteContent.get(operation.path)
         if (next === undefined) throw new Error(`缺少待写入内容：${operation.path}`)
         if (operation.type === 'create_note') {
-          await this.app.vault.create(normalizePath(operation.path), next)
+          createdFiles.set(operation.path, await this.app.vault.create(normalizePath(operation.path), next))
           createdNotes.push(operation.path)
         } else {
           const file = this.app.vault.getAbstractFileByPath(operation.path)
@@ -1423,8 +1558,22 @@ export class LocalVaultAgent {
           if (!locked || file.stat.mtime !== locked.mtime || file.stat.size !== locked.size) {
             throw new Error(`目标笔记在确认前已经变化，已停止写入：${operation.path}`)
           }
-          await this.app.vault.process(file, () => next)
+          await reach(operation.path, true)
+          try {
+            await this.app.vault.process(file, (now) => {
+              // 记“轮到它了”的工夫被改名、移走的也停下：不然改的是一处，记的是另一处，撤回就找不到。
+              if (safe && (file.path !== operation.path || now !== originalWriteContent.get(operation.path))) {
+                throw new Error(`目标笔记在确认前已经变化，已停止写入：${operation.path}`)
+              }
+              return next
+            })
+          } catch (error) {
+            await reach(operation.path, false).catch(() => undefined)
+            throw error
+          }
           updatedNotes.push(operation.path)
+          updatedFiles.set(operation.path, file)
+          if (safe) this.changedFiles.set(`${actionId}\n${operation.path}`, file)
         }
       }
       for (const operation of moveOps) {
@@ -1452,7 +1601,8 @@ export class LocalVaultAgent {
           const file = this.app.vault.getAbstractFileByPath(path)
           const original = originalWriteContent.get(path)
           const expected = preparedWriteContent.get(path)
-          if (!(file instanceof TFile) || original === undefined || expected === undefined) {
+          // 只退刚才自己改的那一份：被移走了，或这个位置换成了别的文件，都不碰。
+          if (!(file instanceof TFile) || file !== updatedFiles.get(path) || original === undefined || expected === undefined) {
             throw new Error('missing rollback source')
           }
           // 如果用户在本轮执行期间又编辑了笔记，宁可报告需要人工检查，
@@ -1460,7 +1610,11 @@ export class LocalVaultAgent {
           if ((await this.app.vault.cachedRead(file)) !== expected) {
             throw new Error('rollback target changed by user')
           }
-          await this.app.vault.process(file, () => original)
+          await this.app.vault.process(file, (now) => {
+            if (now !== expected) throw new Error('rollback target changed by user')
+            return original
+          })
+          await reach(path, false).catch(() => undefined)
         } catch {
           rollbackProblems.push(path)
         }
@@ -1469,6 +1623,9 @@ export class LocalVaultAgent {
         try {
           const file = this.app.vault.getAbstractFileByPath(path)
           const expected = preparedWriteContent.get(path)
+          // 只收回刚才自己建的那一份：被移走了，或这个位置换成了别的文件，都不碰。
+          const mine = createdFiles.get(path)
+          if (mine && file && file !== mine) throw new Error('created note moved by user')
           if (file instanceof TFile) {
             if (expected === undefined || (await this.app.vault.cachedRead(file)) !== expected) {
               throw new Error('rollback target changed by user')
@@ -1499,7 +1656,7 @@ export class LocalVaultAgent {
 
     this.search.clear()
     return {
-      id: `vault-action-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      id: actionId,
       createdAt: Date.now(),
       planTitle: plan.title,
       moves: completedMoves,
@@ -1508,7 +1665,69 @@ export class LocalVaultAgent {
       createdNotes,
       updatedNotes,
       createdArtifacts,
+      ...(safe && originals.length > 0 ? { backedUp: true } : {}),
     }
+  }
+
+  /**
+   * 撤回这次改的正文：逐字核对现在还是我们写进去的那份，才恢复成原样。
+   * 后来又动过、移走、删掉的不碰，列出来告诉用户。只管正文，不删文件、不挪文件。
+   */
+  async undoWrites(record: VaultActionRecord, backups: NoteBackupStore): Promise<NonNullable<VaultActionRecord['undoKept']>> {
+    const backup = await backups.get(record.id)
+    if (!backup) throw new Error('改之前的原样已经不在这台电脑上了（只留最近 30 天），可以用 Obsidian 的「文件恢复」找回')
+    const left: NonNullable<VaultActionRecord['undoKept']> = []
+    // 那次还没动到它就停了的：现在的内容是别人写的，不是我们改的，也不算在撤回的篇数里。
+    const reached = backup.items.filter((item) => item.reached)
+    record.updatedNotes = reached.map((item) => item.path)
+    const failed: string[] = []
+    for (const item of reached) {
+      // 上次已经撤回来的不再碰：后来就算又变得和 AI 改的一样，也是他自己改的。
+      if (item.undone || this.undoneNotes.has(`${record.id}\n${item.path}`)) continue
+      const file = this.app.vault.getAbstractFileByPath(item.path)
+      if (!(file instanceof TFile)) { left.push({ path: item.path, reason: 'missing' }); continue }
+      // 改好的那份移走了，这个位置现在是另一份文件：哪怕内容一样也不动。
+      const mine = this.changedFiles.get(`${record.id}\n${item.path}`)
+      if (mine && mine !== file) { left.push({ path: item.path, reason: 'missing' }); continue }
+      let changed = false
+      try {
+        await this.app.vault.process(file, (now) => {
+          // 上次撤到一半断了：这篇已经是原样，不算没撤成。
+          changed = now !== item.after && now !== item.before
+          return changed ? now : item.before
+        })
+      } catch (error) {
+        // 一篇写不进去，别的照样撤；哪篇没撤成要说清楚。
+        failed.push(`《${(item.path.split('/').at(-1) ?? item.path).replace(/\.md$/iu, '')}》没能撤回（${error instanceof Error ? error.message : String(error)}）`)
+        continue
+      }
+      if (changed) { left.push({ path: item.path, reason: 'changed' }); continue }
+      item.undone = true
+      this.undoneNotes.add(`${record.id}\n${item.path}`)
+      await backups.put(backup).catch((error: unknown) => console.warn('[ai-linzi] undo progress not saved:', error))
+    }
+    this.search.clear()
+    if (failed.length > 0) {
+      const done = reached.length - left.length - failed.length
+      throw new Error(`${done > 0 ? `已撤回 ${done} 篇，` : ''}${failed.slice(0, 3).join('、')}。再撤回一次可以接着撤没成的。`)
+    }
+    return left
+  }
+
+  /** 把改之前的原样（或者撤回了的、改好的那一版）另存一份，不动现在的。 */
+  async saveOriginalCopy(id: string, path: string, backups: NoteBackupStore, which: 'before' | 'after' = 'before'): Promise<string> {
+    const item = (await backups.get(id))?.items.find((one) => one.path === path)
+    if (!item) throw new Error(`${which === 'after' ? '改好的那一版' : '改之前的原样'}已经不在这台电脑上了（只留最近 30 天）`)
+    const plan = this.withFreeNames({
+      title: '另存原样', summary: '', notes: [], exact: true,
+      operations: [{ type: 'create_note', path: path.replace(/\.md$/iu, which === 'after' ? '_改后.md' : '_改前.md'), content: item[which] }],
+    })
+    const [operation] = plan.operations
+    if (operation.type !== 'create_note') throw new Error('没能另存原样')
+    const parent = operation.path.split('/').slice(0, -1).join('/')
+    if (parent && !this.app.vault.getAbstractFileByPath(parent)) await this.app.vault.createFolder(parent)
+    await this.app.vault.create(operation.path, item[which])
+    return operation.path
   }
 
   async undo(record: VaultActionRecord): Promise<void> {

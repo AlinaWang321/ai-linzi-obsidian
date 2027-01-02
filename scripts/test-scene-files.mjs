@@ -206,6 +206,14 @@ assert.match(format([{ ...cut, output: `${cut.output.slice(0, 4000)}…[已达�
 const ledger = new receipt.ReadLedger()
 ledger.absorb([page('a/甲.md', 0, 10, 20), search])
 assert.equal(ledger.isFullyRead('a/甲.md'), false)
+{
+  // 整篇改写前：读到头才算；文件比本机能读的更长、随消息带上的被截过，都不算读完。
+  const full = new receipt.ReadLedger()
+  full.absorb([page('a/甲.md', 0, 10, 20), page('a/甲.md', 10, 20, 20), page('a/长.md', 0, 120000, 120000, { sourceTruncated: true })])
+  assert.equal(full.isFullyRead('a/甲.md'), true)
+  assert.equal(full.isFullyRead('a/长.md'), false)
+  assert.equal(full.isFullyRead('a/没读过.md'), false)
+}
 assert.deepEqual([...ledger.readPaths()], ['a/甲.md'])
 assert.ok(ledger.usedSearch())
 assert.equal(format([page('甲/纪要.md', 0, 5, 5), page('乙/纪要.md', 0, 5, 5)]), '读了《纪要（甲）》《纪要（乙）》全文')

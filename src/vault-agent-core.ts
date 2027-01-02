@@ -131,6 +131,8 @@ export interface VaultOrganizePlan {
   summary: string
   operations: VaultOrganizeOperation[]
   notes: string[]
+  /** 路径是插件自己从库里拿的真实位置，不是 AI 写的：不再把 raw、wiki、output 当成绑定目录的简称换算。 */
+  exact?: true
 }
 
 export interface VaultPlanPathBindings {
@@ -160,6 +162,8 @@ export function resolveVaultBoundPath(
     { aliases: ['$RAW', 'raw'], root: normalizedBindingRoot(bindings.rawRoot, '01_Raw') },
     { aliases: ['$WIKI', 'wiki'], root: normalizedBindingRoot(bindings.wikiRoot, '02_Wiki') },
   ]
+  // 已经是绑定好的真实位置就不再换算：输出文件夹本身叫“Output/新稿”时，换算两次会变成“Output/新稿/新稿”。
+  if (roots.some(({ root }) => normalized === root || normalized.startsWith(`${root}/`))) return normalized
   for (const { aliases, root } of roots) {
     for (const alias of aliases) {
       if (normalized.toLocaleLowerCase() === alias.toLocaleLowerCase()) return root
@@ -1977,6 +1981,8 @@ export function isTrailingActionAnnouncement(answer: string): boolean {
   if (/^\[{1,2}[^[\]]{0,20}\b(?:tool|function) (?:request|call|use)s?\b[^[\]]{0,20}\b(?:omitted|removed|hidden|redacted|unavailable)\b[^[\]]{0,60}\]{1,2}\.?$/.test(english)) {
     return true
   }
+  // 同一类占位的另一种写法：整篇只有 [[tool?]]、[[tool call]]。
+  if (/^\[\[(?:tool|function)(?: (?:call|request|use)s?)?[?!. ]*\]\]\.?$/.test(english)) return true
   // Luna 偶尔会在中文承诺后用英文 "a moment" 收尾。它不是结果，而是把本轮
   // 工作推迟到一个并不存在的后台任务；同样拦住第一人称的英文后续承诺。
   if (
@@ -2076,6 +2082,11 @@ export function announcesLookup(answer: string): boolean {
 export function stopsAtNextStep(answer: string): boolean {
   const text = answer.normalize('NFKC').replace(/[\s*]+/g, '')
   if (text.length > 200 || /[?？][”」’"』)）]*$/u.test(text)) return false
+  // “我把相关内容再看完整一点，避免说偏了”“我找到那篇了，读一下原文确认具体数据”：整段很短，也只报了下一步。
+  // 后面跟着结论的（“我把那篇看完了，……”“……，建议按 A 做”）不算。
+  if (text.length <= 80 && (
+    /^(?:[^,。!?;:]{1,4}[,。!])?我(?:先|再)?把[^,。!?;]{1,24}?(?:先|再|都)?(?:看|读|翻|查|核对)(?:得?(?:更|再)?(?:完整|仔细|全)(?:一点|一些|些)?|完|一遍|一下)(?:[。!]*$|,(?:避免|免得|以免|再|然后|确认|确保|好|看看)(?![^]*(?:是(?!哪|什么|多少|几|否|不是)|:)))/u.test(text) ||
+    /(?:^|[,。])(?:我)?(?:再|先|去|来|现在)?(?:读|看|翻|查|核对)(?:一下|一遍|完)?(?:原文|全文|正文|原笔记)(?:(?:,|再|来|去|好)*(?:确认|核对|核实|看看?|查|找)[^,。!?你您]{0,16})?[。!]*$/u.test(text))) return true
   const first = /^(?:(?:好的?|行|可以|没问题|收到|明白|[^,。!?;:]{1,4})[,。!])?(?:那)?我(?:现在|这就|马上)?(?:先|去|来|再|这就|马上)([^。!?;…]*)/u.exec(text)?.[1]
   return first !== undefined && !/^(?:说|讲|问|给你|直接给|回答|坦白|声明|提醒|抛|亮|表个?态|认个?错)/u.test(first) &&
     /一下|一遍|一轮|出来|清楚|找|查|搜|读|看|翻|核|整理|梳理|对齐|确认|调|拉/u.test(first)

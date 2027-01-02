@@ -12,7 +12,7 @@ assert.match(main, /requireProAccess\('多笔记与文件夹授权'\)/)
 assert.match(main, /requireProAccess\('主对话图片附件'\)/)
 assert.match(
   main,
-  /authorizedContent = localSkillHasPrimaryInput \|\| skillUpdaterTurn\s*\?\s*undefined\s*:\s*await this\.authorizedContentContext\(noteContext\?\.path, sceneTurn \|\| starterWithAttachments\)/,
+  /authorizedContent = localSkillHasPrimaryInput \|\| skillUpdaterTurn\s*\?\s*undefined\s*:\s*await this\.authorizedContentContext\(noteContext\?\.path, sceneTurn \|\| starterWithAttachments, referenced\)/,
   '已有主要输入的 Skill 和 Skill 更新专用轮都不能顺带发送附件栏里的其他资料',
 )
 assert.match(main, /vaultAccess: true,/, '主对话的当前模型必须默认获得插件级 Vault 工具能力')

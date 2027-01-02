@@ -488,6 +488,7 @@ console.log('[test-vault-task-state]')
     assert.equal(core.isTrailingActionAnnouncement(real), false, real)
   }
   assert.equal(core.isTrailingActionAnnouncement('[[tool request omitted in this environment]]'), true, '只吐占位，不算回答')
+  for (const junk of ['[[tool?]]', '[[tool call]]', '[[Tool]]']) assert.equal(core.isTrailingActionAnnouncement(junk), true, junk)
   for (const real of ['[[陈老师咨询]]', '[[Tool request 模板]]', '日志里写着 [[tool request omitted in this environment]]，意思是没有发出读取请求。']) {
     assert.equal(core.isTrailingActionAnnouncement(real), false, real)
   }
@@ -766,11 +767,13 @@ console.log('第13组 空承诺整段扫描（0.7.66）')
   for (const stop of [
     '我去核一下何姐的跟进记录，确认具体日期。', '我去核对一下当时和老许谈的具体约定。', '小周，我先把两份记录过一遍。',
     '我先把林岚已有的进展和谈薪方法对齐一下；目前能确认的是：她做完了 6 页作品集，投了 11 家、拿到 3 个面试。', '好的，我来梳理一下这几次咨询。',
+    '我把相关内容再看完整一点，避免只凭片段说偏了。', '我找到十月复盘里提到的文章了，读一下原文确认具体数据。', '小周，我把那两篇都读一遍。', '找到了，先看一下全文。', '读一下原文确认具体数据。', '我把原文看完，确认一下报名截止时间是哪天。', '我把那篇看完，再回答你。',
   ]) assert.equal(core.stopsAtNextStep(stop), true, stop)
   for (const real of [
     '我先说结论：涨价可以，但先涨新客户。', '我先问一句：你说的是哪位李薇？', '我先确认一下，你要给哪一位李薇写？', '我听下来，你停掉免费咨询，是因为 14 个人里没有一个付费。',
     '小周，你和老许谈的是首月薪水的 10%。', '小周，我搜了「宠物殡葬」，没找到相关记录。', '别海投了，先看清岗位要什么，再改简历。', '我来给你写一版：别海投了，投准一点。',
     `我先把进展理一下。${'这是正文。'.repeat(60)}`,
+    '我把重点放在前三句。', '你停掉免费咨询，是因为 14 个人里没有一个付费。想看细节，可以翻原文。', '我把这篇看完了：你停掉它，是因为没人付费。', '我把原文读完后发现，活动是周六。', '我把几份材料看完，建议按 A 方案执行。', '活动是周六，原文写得很清楚。', '我把原文看完，确认报名截止时间是周六。', '发之前，你再看一遍全文。', '想知道细节，你读一下原文。',
   ]) assert.equal(core.stopsAtNextStep(real), false, real)
   for (const no of [
     '小周，我知道你在为何姐准备三个月陪跑方案，但**我这里没有你答应她的具体时间记录**，不能瞎猜。', '小周，我只知道你后来停了免费咨询，**具体原因你还没跟我说过**，我不想替你编一个。',

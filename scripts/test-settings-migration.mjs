@@ -71,7 +71,7 @@ assert('保护原因归类为 skills-root', protectedVaultPathReason('system/ski
 assert('普通目录不受影响', !isProtectedVaultPath('02_Wiki/客户档案/小B.md'))
 
 console.log('第5组 撤销文案与「上一次」语义')
-assert('撤销上一次不再跳过无移动记录', main.includes('return this.vaultActionHistory.find((record) => !record.undoneAt)'))
+assert('撤销上一次不再跳过无移动记录', /return this\.vaultActionHistory\.find\(\(record\) => record\.backedUp\s*\? !record\.writesUndoneAt \|\| \(record\.moves\.length > 0 && !record\.undoneAt\)\s*: !record\.undoneAt\)/u.test(main))
 assert('删除类记录指向废纸篓', main.includes('这次操作是移入回收站，请到系统废纸篓'))
 assert('新建类记录说明需手动删除并列出路径', main.includes('这次操作是新建文件，插件不会自动删除'))
 assert('改写类记录诚实说明无法还原', main.includes('插件没有保存改写前的版本，无法自动还原'))

@@ -56,6 +56,8 @@ export interface SkillNotesDeps {
   /** 在本机查这几个词在不在这篇里，只回有的那几个；正文不发。 */
   contains: (path: string, words: string[]) => Promise<string[]>
   read: (path: string, maxChars: number) => Promise<{ text: string; partial: boolean }>
+  /** 库里有哪些笔记，只在本机用来认名字。 */
+  names?: () => string[]
   describe: (path: string) => { title: string; folder: string; date: string; draft?: boolean }
   progress: (text: string) => void
   /** 插件和 Skill 的文件夹、点过 × 的：每次要发出去之前都重新问一遍。 */
@@ -171,7 +173,9 @@ export async function chooseSkillNotes(
   const { request } = input
   // 说了不要用打开的这篇，就连开头也不发给 AI 判断；像是在拒绝又没认准的，也先只给标题。
   const stance = openNoteStance(request, input.current?.title)
-  const unwanted = (path: string) => refusesNamedFile(request, path)
+  // “不要读日记.md，参考私密日记.md”：得知道库里另有一份《私密日记》，才认得出后半句说的不是日记。
+  const names = deps.names?.() ?? []
+  const unwanted = (path: string) => refusesNamedFile(request, path, names)
   const current = input.current && stance !== 'refuse' && !unwanted(input.current.path) && !deps.blocked(input.current.path) ? input.current : undefined
   const result: SkillNotesResult = { useCurrent: false, notes: [], missing: '', searched: false, failed: false, sawCurrent: false }
   // 以前超过这个字数的笔记写不了公众号、不会发出去；现在也先只给标题。

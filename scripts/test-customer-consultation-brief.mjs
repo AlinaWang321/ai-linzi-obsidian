@@ -151,7 +151,7 @@ assert.match(mainSource, /咨询简报修改要求/)
 assert.match(mainSource, /delete message\.consultationBriefDraft/)
 assert.match(
   mainSource,
-  /messagesForApi\(\): WireMessage\[\][\s\S]*?\.map\(\(\{ id, role, parts \}\) => \(\{ id, role, parts \}\)\)/,
+  /messagesForApi\(\): WireMessage\[\][\s\S]*?\.map\(\(\{ id, role, parts, savedDrafts \}, index, talk\) => \(\{\s*id, role,[^}]{0,80}parts: savedDrafts\?\.length \? withSavedRecord\(\{ id, parts \}, savedDrafts, [^\n]{0,120}\)\s*: this\.retryReminder && role === 'user' && index === talk\.length - 1 \? \[\.\.\.parts, \{ type: 'text', text: this\.retryReminder \}\] : parts,\s*\}\)\)/,
   '咨询简报隐藏源稿不得上传普通主对话 API',
 )
 assert.match(source, /CUSTOMER_CONSULTATION_OUTPUT_FOLDER/)

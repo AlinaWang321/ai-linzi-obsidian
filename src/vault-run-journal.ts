@@ -14,6 +14,10 @@ export interface VaultRunJournal {
   snapshots: { path: string; mtime: number; size: number }[]
   /** truncatedAt：文件比本机能读的更长，只读到这里；续跑后也不能说“全文”。 */
   reads: Record<string, { nextOffset: number | null; totalChars: number; truncatedAt?: number }>
+  /** AI 手里现在有每一份的哪几段原文；压缩以后清空重记，续跑时“读完了没有”只看它。 */
+  seen?: Record<string, [number, number][]>
+  /** 正文太长、只拿到前面一截的，截在哪。 */
+  cutAt?: Record<string, number>
   plan: string[]
   summaries: Record<string, string>
   drafts: Record<string, string>

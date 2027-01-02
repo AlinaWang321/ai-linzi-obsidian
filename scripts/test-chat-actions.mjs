@@ -80,7 +80,7 @@ assert.match(main, /feedKnowledgeWithResult\(this\.plugin, lockedFile\)/)
 assert.match(main, /\/api\/plugin\/v1\/memories\/remember/)
 assert.match(main, /pendingRetryReason = 'missing_tool_use'/)
 assert.match(main, /vaultWriteSnapshots: this\.plugin\.captureVaultWriteSnapshots\(plan\)/)
-assert.match(main, /applyVaultPlan\(plan, message\.vaultWriteSnapshots\)/)
+assert.match(main, /applyFromCard\(message, ready, message\.vaultWriteSnapshots, shown\)/)
 
 // 0.7.63 课件PPT 内置技能:排在销售复盘之后、存入知识库之前
 assert.match(main, /id: 'deck-builder'/)

@@ -1,3 +1,4 @@
+import { mergeRanges } from './read-receipt'
 import type { VaultRunJournal } from './vault-run-journal'
 
 export const VAULT_WORK_NAMES = new Set(['set_task_plan', 'save_research_note', 'stage_note_draft', 'propose_staged_notes'])
@@ -10,17 +11,27 @@ export function safeWorkPath(value: unknown): string {
   }
   return path
 }
+/** AI 手里有哪几段。旧版本留下的断点没记：没压缩过就按从头读到哪算，压缩过的当没有。 */
+export function seenRanges(journal: Pick<VaultRunJournal, 'seen' | 'reads' | 'summaries'>): Record<string, [number, number][]> {
+  return journal.seen ??= Object.keys(journal.summaries).length > 0 ? {} : Object.fromEntries(Object.entries(journal.reads)
+    .map(([path, read]) => [path, [[0, read.nextOffset ?? read.truncatedAt ?? read.totalChars]]]))
+}
 export function recordWorkRead(journal: VaultRunJournal, path: string, output: string) {
   const data = JSON.parse(output) as { offset?: number; nextOffset?: number | null; totalChars?: number; text?: string; content?: string; truncated?: boolean; sourceTruncated?: boolean }
   if (!Number.isFinite(data.totalChars) || data.nextOffset === undefined) return
   const start = data.offset ?? 0
+  const readTo = start + (data.text ?? data.content ?? '').length
+  const seen = seenRanges(journal)
+  // 先读后半段、再读前半段也算读完，所以一段一段记，不只记“从头读到哪”。
+  seen[path] = mergeRanges([...(seen[path] ?? []), [start, data.nextOffset ?? (data.sourceTruncated ? readTo : data.totalChars!)]])
   const old = journal.reads[path]
+  // 最后一页先读到、正文又被截断的，也要记住截在哪，不然前面补齐以后会当成读完了全文。
+  if (data.nextOffset === null && data.sourceTruncated) (journal.cutAt ??= {})[path] = readTo
   const covered = old?.nextOffset === null ? old.totalChars : old?.nextOffset ?? 0
   if (start > covered) return // Reading the last page alone is not reading the entire file.
   const end = data.nextOffset === null ? data.totalChars! : data.nextOffset
   const next = Math.max(covered, end)
-  const readTo = start + (data.text ?? data.content ?? '').length
-  const truncatedAt = data.nextOffset === null && data.sourceTruncated ? readTo : old?.truncatedAt
+  const truncatedAt = journal.cutAt?.[path] ?? old?.truncatedAt
   journal.reads[path] = {
     nextOffset: next >= data.totalChars! ? null : next,
     totalChars: data.totalChars!,

@@ -24,7 +24,7 @@ import {
 } from './scene-files'
 import { type SkillNotesDeps } from './skill-notes'
 import { readReceiptParts, READ_RECEIPT_MAX_MORE, ReadLedger, type ReadReceipt } from './read-receipt'
-import { VAULT_WORK_NAMES, runVaultWorkTool, recordWorkRead } from './vault-work-tools'
+import { VAULT_WORK_NAMES, runVaultWorkTool, recordWorkRead, seenRanges } from './vault-work-tools'
 /**
  * AI霖子 Obsidian 插件 · 学员内容工作流
  *
@@ -86,6 +86,7 @@ import {
   runWechatWriter,
   recoverPendingWechatWriter,
   writeOutput,
+  composeOutput,
   saveAiImageToVault,
   vaultImageToReferenceDataUrl,
   type AiImageRatio,
@@ -118,7 +119,7 @@ import {
 } from './conversation-title-core'
 import { requestConversationTitle } from './conversation-title-modal'
 import { boundedWait } from './bounded-wait'
-import { friendlyErrorMessage } from './friendly-error'
+import { EMPTY_NATIVE_STEP_MESSAGE, friendlyErrorMessage } from './friendly-error'
 import { connectWithRetry, isChatConnectionFailure } from './chat-connect-retry'
 import {
   freshChatViewState,
@@ -144,6 +145,28 @@ import {
 } from './chat-attachment-turn'
 import { closestQrOverlayRatio, overlayQrDataUrl } from './qr-overlay'
 import { extractCreateNoteBlocks, type CreateNoteBlock } from './create-note'
+import {
+  AUTO_SAVE_MAX_NOTES,
+  asksForFile, draftHash,
+  looksLikeCustomerNote,
+  markerInCode,
+  namedFolder,
+  draftMark,
+  editsDraftInChat,
+  HAND_IN_REMINDER,
+  pickDraft,
+  revisionOf,
+  savingRefused,
+  wantsAnother,
+  sameDraft,
+  revisedBody,
+  ownProperties,
+  withoutDraftMarkers,
+  type SavedDraft,
+} from './auto-save'
+import { openNoteBackupStore, pruneNoteBackups, type NoteBackupStore } from './note-backup-store'
+import { type HiddenChanges, renderNoteChanges, renderSavedDraftLine, renderUndoLine, onlyChangedNotes, STILL_WRITING_MESSAGE, undoneMessage } from './note-change-card'
+import { draftKind, draftKindOfFolder, isKnownDraftKind } from './output-routing'
 import {
   explicitMemoryContent,
   isCurrentNoteKnowledgeSaveIntent,
@@ -362,6 +385,7 @@ import {
   normalizeLocalSkillRoot,
   type LocalSkillOutput,
 } from './local-skill-core'
+import { carriedText, comesFromNote, findReferenced, namesAnotherFile, otherNamedFile, refusesFile, referencedTitles } from './work-target'
 import { resolveLocalSkillTurnPolicy } from './local-skill-turn'
 import {
   extractChatAiImageRequests,
@@ -398,6 +422,7 @@ import {
 } from './current-note-intent'
 import {
   openCustomerCrmSyncModal,
+  parseLocalCustomerProfile,
   readLocalCustomerProfile,
 } from './customer-profile-sync'
 import {
@@ -644,6 +669,14 @@ interface PluginCapabilities {
       skillNotes?: {
         available?: boolean
       }
+      /** 新稿自动存、改旧笔记先看对比、改完能撤回；没打开时写文件的做法和以前一样。 */
+      autoSave?: {
+        available?: boolean
+      }
+      /** 贴在话里的文字不再连带打开的笔记；点名不要读的不发；「参考《某某》」一起带上。 */
+      workTarget?: {
+        available?: boolean
+      }
       currentNote?: {
         starterMaxChars?: number
       }
@@ -740,6 +773,8 @@ interface WireMessage {
   illustrationDelivery?: IllustrationDelivery
   /** 本地 Vault 检索来源；只保存在插件本机历史，messagesForApi 会剥离。 */
   vaultSources?: VaultMessageSource[]
+  /** 这一轮处理的是贴在话里的文字，没带任何笔记；lock 是对话里原本锁定的那篇，说「改这篇」时仍指它。 */
+  ownText?: { lock?: string }
   /** 读到文件的那一轮，用户当时打开的是哪篇；下次发问时不同，就是换了笔记。只存本机。 */
   openNotePath?: string
   /** 这条回答真正用了哪些文件；按实际交给 AI 的正文算，只存本机。 */
@@ -754,8 +789,19 @@ interface WireMessage {
   imageAttachmentNames?: string[]
   /** 本地整理方案的执行日志 ID；方案正文仍在 parts 的本机副本中。 */
   vaultActionId?: string
+  /** 这条回复里已经自动存好的新稿；按出现的先后对应，只存本机。 */
+  savedDrafts?: SavedDraft[]
+  /** 这一稿是在改前面存过的那份：卡片上要能改成“另存一份”。 */
+  draftRevision?: boolean
+  /** 改的是哪一份、改稿那一刻的样子：原文件后来改名、移走、被改过，都照这里说的来。properties 只有原样存的才有。 */
+  draftFrom?: { title: string; kind?: string; hash: string; properties?: string }
+  /** 手动确认新建的那几篇，真正用的名字；执行记录清掉以后还要认得。 */
+  createdNotes?: string[]
+  /** 写的是对外发的稿子，这条对话里又读过像客户资料的文件：提醒发布前核对。 */
+  customerHint?: boolean
   /** 确认执行整理方案失败的本机错误；只存本机历史，用于卡片提示与下一轮纠错。 */
-  vaultExecuteError?: { message: string; at: number }
+  /** kept：只新建的那几篇里，已经建好、没能退回去的（第几篇 → 路径），再点只补剩下的。 */
+  vaultExecuteError?: { message: string; at: number; kept?: Record<number, string> }
   /** 跨文件写入方案生成时锁定的文件版本；只保存路径/mtime/size，不含正文。 */
   vaultWriteSnapshots?: VaultWriteSnapshot[]
   /** 本地 Skill 动作日志只保存元数据，不保存命令输出、系统路径或正文。 */
@@ -1158,6 +1204,9 @@ function confirmLocalSkillAction(
   })
 }
 
+/** 这次要撤的是改过的正文（没移动过，或移动已经撤了）。 */
+const undoesWrites = (record: VaultActionRecord): boolean => record.backedUp === true && (record.moves.length === 0 || record.undoneAt !== undefined)
+
 function confirmAction(
   app: App,
   options: {
@@ -1179,6 +1228,11 @@ function confirmAction(
   })
 }
 
+/** 最近多少次动作留着记录；太少的话，聊几轮后前面的撤回按钮就没了。 */
+const VAULT_ACTION_HISTORY_MAX = 60
+/** 没用过“改前留原样”的人照旧留 20 条；留过原样的多留些，免得撤回入口太早没了。 */
+const keepRecentActions = (records: VaultActionRecord[]): VaultActionRecord[] =>
+  records.slice(0, records.some((record) => record.backedUp) ? VAULT_ACTION_HISTORY_MAX : 20)
 const BUTTON_PRESS_FEEDBACK_MS = 180
 const buttonFeedbackContainers = new WeakSet<HTMLElement>()
 const buttonFeedbackTimers = new WeakMap<HTMLButtonElement, number>()
@@ -1432,6 +1486,12 @@ function uid(): string {
   return window.activeWindow.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`
 }
 
+/** 一句话都没有、也没说要用哪个工具。 */
+function isEmptyNativeStep(data: Record<string, unknown>): boolean {
+  return typeof data.responseId === 'string' && !(Array.isArray(data.toolCalls) && data.toolCalls.length > 0) &&
+    !(typeof data.text === 'string' && data.text.trim())
+}
+
 function isRetryableNativeTransportError(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error)
   return /Failed to fetch|Load failed|NetworkError|ERR_CONNECTION_(?:CLOSED|RESET)|ERR_NETWORK_CHANGED|socket hang up|ECONNRESET|ETIMEDOUT/i.test(message)
@@ -1590,6 +1650,10 @@ export default class AiLinziPlugin extends Plugin {
   private settingsSaveQueue: Promise<void> = Promise.resolve()
   private savedIllustrationJobs: unknown[] = []
   readonly activeIllustrationDeliveries = new Set<string>()
+  /** 正在存新稿的那几条消息；重启后是空的，用来认出上次存到一半的。 */
+  readonly savingDraftMessages = new Set<string>()
+  /** 正在执行或另存的确认卡：「确认修改」和「另存一份」只能进行一个。 */
+  readonly busyCards = new Set<string>()
   private imageStyleContext: SavedImageStyleContext | null = null
   private vaultActionHistory: VaultActionRecord[] = []
   private localSkillRunHistory: LocalSkillRunRecord[] = []
@@ -1935,7 +1999,7 @@ export default class AiLinziPlugin extends Plugin {
     this.savedIllustrationJobs = Array.isArray(illustrationJobs) ? illustrationJobs : []
     this.imageStyleContext = storedImageStyleContext(imageStyleContext)
     this.vaultActionHistory = Array.isArray(vaultActionHistory)
-      ? vaultActionHistory.filter(isStoredVaultActionRecord).slice(0, 20)
+      ? keepRecentActions(vaultActionHistory.filter(isStoredVaultActionRecord))
       : []
     this.localSkillRunHistory = Array.isArray(localSkillRunHistory)
       ? localSkillRunHistory.filter(isStoredLocalSkillRunRecord).slice(0, 50)
@@ -2331,7 +2395,10 @@ export default class AiLinziPlugin extends Plugin {
     if (id) return this.vaultActionHistory.find((record) => record.id === id)
     // 0.7.54：「撤销上一次」必须真的指向最近一次整理。旧实现跳过所有无移动记录的
     // 操作去捞更早的一条，用户刚删完文件夹按撤销，撤掉的却是几天前的改名。
-    return this.vaultActionHistory.find((record) => !record.undoneAt)
+    // 又移动又改正文的，两样分开撤：先撤了一样，另一样还在。
+    return this.vaultActionHistory.find((record) => record.backedUp
+      ? !record.writesUndoneAt || (record.moves.length > 0 && !record.undoneAt)
+      : !record.undoneAt)
   }
 
   captureVaultWriteSnapshots(plan: VaultOrganizePlan): VaultWriteSnapshot[] {
@@ -2349,16 +2416,104 @@ export default class AiLinziPlugin extends Plugin {
   async applyVaultPlan(
     plan: VaultOrganizePlan,
     writeSnapshots: VaultWriteSnapshot[] = [],
+    /** 卡片上给用户看过的原文；点确认时文件已经不是它就停下。 */
+    shown?: ReadonlyMap<string, string>,
+    /** 原样留好、马上要动手时告诉卡片编号，卡片先记下来。 */
+    onStart?: (id: string) => Promise<void>,
   ): Promise<VaultActionRecord> {
-    const record = await this.vaultAgent.applyPlan(plan, writeSnapshots)
-    this.vaultActionHistory = [record, ...this.vaultActionHistory].slice(0, 20)
-    await this.saveSettings()
+    const changesNotes = plan.operations.some((operation) =>
+      operation.type === 'append_note' || operation.type === 'replace_note' || operation.type === 'update_note')
+    // 卡片上已经给他看过对比的，不管这会儿开关变没变，都按留原样的做法来。
+    const backups = (this.autoSaveCached() || shown) && changesNotes ? await this.noteBackups() : undefined
+    let started = ''
+    let done: VaultActionRecord | undefined
+    const others = () => this.vaultActionHistory.filter((one) => one.id !== started)
+    try {
+      const record = await this.vaultAgent.applyPlan(plan, writeSnapshots, backups ? {
+        backups,
+        shown,
+        started: async (pending) => {
+          started = pending.id
+          this.runningActions.add(started)
+          this.vaultActionHistory = keepRecentActions([pending, ...others()])
+          await this.saveSettings()
+          await onStart?.(started)
+        },
+      } : undefined)
+      done = record
+      this.vaultActionHistory = keepRecentActions([record, ...others()])
+      await this.saveSettings()
+      if (backups) {
+        void pruneNoteBackups(backups, record.id).catch((error) => console.warn('[ai-linzi] note backup prune failed:', error))
+      }
+      return record
+    } catch (error) {
+      if (done && (started || this.autoSaveCached())) {
+        // 文件已经建好、改好，只是执行记录没写进硬盘：不能说没做成，再点一次会多出一份。开着时照样能撤回；重开后按动手前那一笔撤回。
+        console.warn('[ai-linzi] vault action record not saved:', error)
+        new Notice('已经做好了，但这次的执行记录没能存下来。要撤回的话，请先别关 Obsidian。', 9000)
+        return done
+      }
+      if (started && !(error instanceof Error && error.message.includes('自动回滚仍有'))) {
+        // 没改成，也已经退回原样：刚才那一笔不留。有退不回去的，留着让他能撤回。
+        this.vaultActionHistory = others()
+        await this.saveSettings().catch((problem) => console.warn('[ai-linzi] vault action record not saved:', problem))
+      }
+      throw error
+    } finally {
+      this.runningActions.delete(started)
+    }
+  }
+
+  /** 正在往笔记里写的那几次。 */
+  readonly runningActions = new Set<string>()
+
+  /** 撤回改过的正文；后来又动过的不碰，记在 undoKept 里给用户看。 */
+  async undoVaultWrites(id: string): Promise<VaultActionRecord> {
+    const record = this.vaultActionHistory.find((one) => one.id === id)
+    if (!record?.backedUp) throw new Error('没有找到这次修改的记录')
+    if (this.runningActions.has(id)) throw new Error(STILL_WRITING_MESSAGE)
+    record.undoKept = await this.vaultAgent.undoWrites(record, await this.noteBackups())
+    record.writesUndoneAt = Date.now()
+    await this.saveUndone()
+    await this.stepBackSavedDrafts(id).catch((error: unknown) => console.warn('[ai-linzi] draft record not saved:', error))
     return record
+  }
+
+  /** 这次改过的那几篇：改之前、改完时各是什么样（只给指纹），撤回来没有。 */
+  async writtenNotes(id: string): Promise<{ path: string; before: string; after: string; undone: boolean }[]> {
+    const backup = await (await this.noteBackups()).get(id)
+    return (backup?.items ?? []).filter((item) => item.reached)
+      .map((item) => ({ path: item.path, before: draftHash(item.before), after: draftHash(item.after), undone: item.undone === true }))
+  }
+
+  /** 在别的对话里撤回的：那条对话里记着的存稿也跟着退回去。 */
+  private async stepBackSavedDrafts(id: string): Promise<void> {
+    const restored = (await this.writtenNotes(id)).filter((note) => note.undone)
+    if (restored.length === 0) return
+    await this.enqueueConversationMutation(async () => {
+      if (this.savedConversations.filter((convo) => stepBackDrafts(convo.messages, id, restored)).length > 0) await this.saveSettings()
+    })
+  }
+
+  /** 撤回了的那几篇，把 AI 改好的那一版各另存一份。 */
+  async keepUndoneCopies(id: string): Promise<string[]> {
+    const undone = (await this.writtenNotes(id)).filter((note) => note.undone)
+    if (undone.length === 0) throw new Error('改好的那一版已经不在这台电脑上了（只留最近 30 天）')
+    const paths: string[] = []
+    for (const note of undone) paths.push(await this.vaultAgent.saveOriginalCopy(id, note.path, await this.noteBackups(), 'after'))
+    return paths
+  }
+
+  async keepOriginalCopy(id: string, path: string): Promise<string> {
+    return this.vaultAgent.saveOriginalCopy(id, path, await this.noteBackups())
   }
 
   async undoVaultAction(id?: string): Promise<VaultActionRecord> {
     const record = this.getVaultActionRecord(id)
     if (!record) throw new Error('没有找到可撤销的 AI Vault 整理记录')
+    if (this.runningActions.has(record.id)) throw new Error(STILL_WRITING_MESSAGE)
+    if (undoesWrites(record)) return this.undoVaultWrites(record.id)
     if (record.moves.length === 0) {
       // 0.7.54：按记录真实内容说明去哪儿找，旧文案一律说"只有回收站笔记"会把
       // 新建/覆盖/生成成品的用户骗去翻废纸篓（那里什么都没有）。
@@ -2384,8 +2539,13 @@ export default class AiLinziPlugin extends Plugin {
     }
     await this.vaultAgent.undo(record)
     record.undoneAt = Date.now()
-    await this.saveSettings()
+    await this.saveUndone()
     return record
+  }
+
+  /** 文件已经撤回来了，只是这条记录没写进硬盘：不能说没撤成。重开后再撤一次也没事。 */
+  private async saveUndone(): Promise<void> {
+    await this.saveSettings().catch((error: unknown) => console.warn('[ai-linzi] undo record not saved:', error))
   }
 
   async recordLocalSkillRun(record: LocalSkillRunRecord): Promise<void> {
@@ -2429,14 +2589,28 @@ export default class AiLinziPlugin extends Plugin {
       new Notice('没有可撤销的 AI Vault 整理记录')
       return
     }
+    if (this.runningActions.has(record.id)) {
+      new Notice(STILL_WRITING_MESSAGE, 7000)
+      return
+    }
     const ok = await confirmAction(this.app, {
       title: '撤销上一次 AI Vault 整理',
-      message: `将把「${record.planTitle}」移动/重命名的 ${record.moves.length} 项恢复到原位置。整理时新建的空文件夹会保留，不删除任何文件。`,
+      message: undoesWrites(record)
+        ? `将把「${record.planTitle}」改过的 ${record.updatedNotes?.length ?? 0} 篇笔记恢复成改之前的样子。后来又改过的不会动。`
+        : `将把「${record.planTitle}」移动/重命名的 ${record.moves.length} 项恢复到原位置。整理时新建的空文件夹会保留，不删除任何文件。`,
       confirmLabel: '确认撤销',
     })
     if (!ok) return
-    await this.undoVaultAction(record.id)
-    new Notice(`✅ 已撤销「${record.planTitle}」`)
+    const writes = undoesWrites(record)
+    try {
+      new Notice(undoneMessage(await this.undoVaultAction(record.id), writes), 9000)
+    } catch (error) {
+      const why = error instanceof Error ? error.message : String(error)
+      new Notice(why.startsWith('已撤回') ? why : `没有撤销：${why}`, 9000)
+    }
+    for (const leaf of this.app.workspace.getLeavesOfType(VIEW_TYPE_CHAT)) {
+      if (leaf.view instanceof ChatView) await leaf.view.showUndone(record)
+    }
   }
 
   async loadCloudSessions(): Promise<CloudSessionSummary[]> {
@@ -2855,6 +3029,28 @@ export default class AiLinziPlugin extends Plugin {
     return this.capabilitiesCache?.data.features?.chat?.skillNotes?.available === true
   }
 
+  /** 云端已对这个账号打开「新稿自动存、改旧笔记先看对比」。 */
+  autoSaveCached(): boolean {
+    return this.capabilitiesCache?.data.features?.chat?.autoSave?.available === true
+  }
+
+  workTargetCached(): boolean {
+    return this.capabilitiesCache?.data.features?.chat?.workTarget?.available === true
+  }
+
+  private noteBackupStore: Promise<NoteBackupStore> | undefined
+
+  /** 改之前的原样放在这台电脑的本机数据库里，按笔记库分开，不进 data.json。 */
+  private noteBackups(): Promise<NoteBackupStore> {
+    if (!this.noteBackupStore) {
+      const adapter = this.app.vault.adapter as { getBasePath?: () => string }
+      const opening = openNoteBackupStore(adapter.getBasePath?.() ?? this.app.vault.getName())
+      opening.catch(() => { this.noteBackupStore = undefined })
+      this.noteBackupStore = opening
+    }
+    return this.noteBackupStore
+  }
+
   /** 技能按钮动笔前能不能自己去找笔记；问不到就当没打开，照旧只用当前笔记。 */
   async skillNotesEnabled(): Promise<boolean> {
     // 有旧清单就先用旧的、后台再刷新，不让弹窗等网络。
@@ -2920,6 +3116,7 @@ export default class AiLinziPlugin extends Plugin {
       progress,
       blocked,
       ask: (body) => this.api('/api/plugin/v1/skills/gather-notes', { method: 'POST', body }),
+      names: () => this.app.vault.getFiles().map((file) => file.path),
       search: async (query) => {
         const { results } = await this.vaultSearch.searchForAgent(query, {
           broad: true, maxSources: 8, isDenied: blocked,
@@ -2971,13 +3168,16 @@ export default class AiLinziPlugin extends Plugin {
   /** 文件或文件夹改名后，已保存对话里的 × 名单跟着改，避免改个名就失效。 */
   async renameExcludedPaths(oldPath: string, newPath: string): Promise<void> {
     const moved = (path: string) => renamedPath(path, oldPath, newPath)
-    const tracked = (convo: SavedConvo) => this.aiReadsFilesCached() || Boolean(convo.excludedPaths?.length)
+    const tracked = (convo: SavedConvo) => this.aiReadsFilesCached() || Boolean(convo.excludedPaths?.length) ||
+      convo.messages.some((message) => message.savedDrafts?.length)
     if (!this.savedConversations.some((convo) => tracked(convo) && (
       convo.excludedPaths?.some((path) => moved(path) !== path) ||
       convo.messages.some((message) => [
         ...[...(message.vaultSources ?? []), ...(message.readReceipt?.items ?? [])].map((item) => item.path ?? ''),
         ...(message.readReceipt?.more ?? []),
         message.openNotePath ?? '',
+        message.ownText?.lock ?? '',
+        ...(message.savedDrafts ?? []).map((draft) => draft.path),
       ].some((path) => moved(path) !== path))
     ))) return
     await this.enqueueConversationMutation(async () => {
@@ -3154,12 +3354,60 @@ function renameMessageSources(messages: WireMessage[], moved: (path: string) => 
       changed = true
     }
     if (message.readReceipt?.more) message.readReceipt.more = message.readReceipt.more.map(moved)
+    if (message.ownText?.lock && moved(message.ownText.lock) !== message.ownText.lock) {
+      message.ownText = { lock: moved(message.ownText.lock) }
+      changed = true
+    }
+    for (const draft of message.savedDrafts ?? []) {
+      if (moved(draft.path) === draft.path) continue
+      draft.path = moved(draft.path)
+      changed = true
+    }
     if (message.openNotePath && moved(message.openNotePath) !== message.openNotePath) {
       message.openNotePath = moved(message.openNotePath)
       changed = true
     }
   }
   return changed
+}
+
+/** 告诉 AI 哪几份已经存好、哪几份用户不要了，免得它说“还没存”。能接着改的给一个编号，它改哪份就写哪份的编号。 */
+function withSavedRecord({ id, parts }: Pick<WireMessage, 'id' | 'parts'>, drafts: SavedDraft[], explain: boolean): WireMessage['parts'] {
+  const words = drafts.map((draft, index) => draft.removedAt ? `用户不要《${draft.title}》，已移进回收站`
+    : draft.failed ? `《${draft.title}》没存上`
+      : `《${draft.title}》（类型 ${draft.kind ?? '其他'}）已自动存到 ${draft.path}，${draft.touched ? '存好以后用户自己又改过；要改它，先用 read_note 把现在的内容读完，再提修改方案' : `编号 ${draftMark(id, index)}`}`)
+  const how = explain
+    ? '。用户让你改上面存过的某一份：把改好的整篇放进标记（不要只写在回答里），标题、类型照抄那一份，第一行最后加上那一份的编号，写成 <<<新建笔记 标题=原标题 类型=原类型 改=编号>>>；另写一份、写成另一种成品，就不加“改=”。他只说“方案”“那条朋友圈”，就是类型对得上的那一份'
+    : ''
+  return [...parts, { type: 'text', text: `\n\n（插件记录：${words.join('；')}${how}）` }]
+}
+
+/** 回复里那几份新稿（或整篇改好的那份）的正文，按出现的先后。 */
+function draftContents(text: string): string[] {
+  const { plan: offered, cleanText } = extractVaultOrganizePlan(text)
+  const marked = extractCreateNoteBlocks(cleanText).blocks.map((block) => block.body)
+  if (marked.length > 0) return marked
+  const rewritten = offered?.operations.flatMap((operation) => operation.type === 'replace_note' ? [operation.content] : []) ?? []
+  return offered ? [...rewritten, ...newNotes(offered).map((note) => note.content)] : []
+}
+
+/** 撤回了某一次修改：只有那一次确实是接着 AI 存的稿子改的，才退回改之前的样子；他自己补写过的，撤回后仍算他改过。 */
+function stepBackDrafts(messages: WireMessage[], id: string, restored: { path: string; before: string }[]): boolean {
+  let changed = false
+  for (const draft of messages.flatMap((message) => message.savedDrafts ?? [])) {
+    const note = draft.revisedBy?.at(-1) === id ? restored.find((one) => one.path === draft.path) : undefined
+    if (!note) continue
+    draft.hash = note.before
+    draft.revisedBy = draft.revisedBy?.slice(0, -1)
+    changed = true
+  }
+  return changed
+}
+
+/** 方案里要新建的笔记；同一份原样交了两遍只算一份。存稿、展示、点确认都按这一份名单来，下标才对得上。 */
+function newNotes(plan: VaultOrganizePlan): { type: 'create_note'; path: string; content: string; reason?: string }[] {
+  const notes = plan.operations.flatMap((operation) => operation.type === 'create_note' ? [operation] : [])
+  return notes.filter((note, index) => notes.findIndex((one) => one.path === note.path && one.content === note.content) === index)
 }
 
 // ── 对话面板 ──────────────────────────────────────────
@@ -3196,6 +3444,8 @@ class ChatView extends ItemView {
   private historyCutAfterId: string | undefined
   /** “处理当前笔记”按钮点击瞬间锁定的那一篇。 */
   private starterNotePath = ''
+  /** 点「处理当前笔记」那一刻的那份文件：还没发就被删掉、原位置换成别的，也认得出来。 */
+  private starterNoteFile: TFile | undefined
   /** 本次打开期间已经随消息发出过的电脑表格；点 × 时据此判断要不要断开旧对话。 */
   private sentUploadIds = new Set<string>()
   private activeTurnLedger: ReadLedger | null = null
@@ -3923,19 +4173,389 @@ class ChatView extends ItemView {
 
   private async saveIllustrationDelivery(sessionId: string, id: string, state: IllustrationDelivery): Promise<void> {
     const snapshot = { ...state, assets: state.assets.map((asset) => ({ ...asset })) }
+    await this.patchMessage(sessionId, id, (message) => { message.illustrationDelivery = snapshot })
+  }
+
+  /** 改某条消息上的本机状态；中途切了对话也只改发起它的那条，已删除的对话不复活。 */
+  private async patchMessage(sessionId: string, id: string, change: (message: WireMessage) => void): Promise<void> {
     if (sessionId === this.sessionId) {
       const message = this.messages.find((item) => item.id === id)
       if (!message) return
-      message.illustrationDelivery = snapshot
+      change(message)
       await this.persistNow()
       this.renderMessages()
+      return
+    }
+    const saved = (await this.plugin.loadConvos()).find((item) => item.id === sessionId)
+    const message = saved?.messages.find((item) => item.id === id)
+    if (!saved || !message) return
+    change(message)
+    await this.plugin.saveConvo({ ...saved, updatedAt: Date.now() })
+  }
+
+  // ── 新稿自动存 ──
+
+  /** 这条回复能不能走自动存：开关开着、用户没说先别存、标记不是在讲格式。拿不准的都留给确认卡。 */
+  private mayAutoSave(answer: string, question: string, goal = ''): boolean {
+    return this.plugin.autoSaveCached() && !answer.startsWith('⚠️') && !asksForFile(question) && !asksForFile(goal) &&
+      !this.refusesSaving(question, goal) &&
+      !markerInCode(answer, '<<<新建笔记') && !markerInCode(answer, '<<<VAULT_ORGANIZE_PLAN>>>')
+  }
+
+  /** 和这份稿子有关的话：从这一句往回，到上一次存好（自动存的、点按钮存的、点确认执行的）为止，最新的在前。 */
+  private wordsForDraft(question: string, goal = '', until?: WireMessage): string[] {
+    const talk = this.talk()
+    const end = until ? talk.indexOf(until) : -1
+    const said = [question, ...(goal ? [goal] : [])]
+    for (const message of talk.slice(0, end < 0 ? talk.length : end).reverse()) {
+      if (message.savedDrafts?.some((draft) => !draft.failed) || message.vaultActionId) break
+      if (message.role === 'user') said.push(message.parts.map((part) => part.text).join(''))
+    }
+    return said
+  }
+
+  /** 这一句、或者这份稿子的前几句里说过先别存，后来也没说可以存。 */
+  private refusesSaving(question: string, goal = ''): boolean {
+    // “别忘记保存”是要存；“标题不用管，把第三条删掉”是说那一处不用动，不是不让存。
+    const denied = (words: string) => isVaultMutationExplicitlyDenied(words
+      .replace(/(?:千万)?(?:别|不要)忘(?:了|记)?/gu, '').replace(/不(?:用|必|需要)再?(?:管|动|改|变|换)了?(?=[\s，,。；;、])/gu, ''))
+    return denied(question) || Boolean(goal && denied(goal)) ||
+      savingRefused(this.wordsForDraft(question, goal))
+  }
+
+  /** 标题里的“类型=…”要不要拆开看：开着自动存，或者这条对话以前存过。 */
+  private readsDraftMarks(): boolean {
+    return this.plugin.autoSaveCached() || this.messages.some((message) => (message.savedDrafts?.length ?? 0) > 0)
+  }
+
+  /** 这条对话里存过、现在还在、也没点 × 的稿子。 */
+  private keptDrafts(): SavedDraft[] {
+    return this.talk().flatMap((message) => message.savedDrafts ?? []).filter((draft) => !draft.failed &&
+      !this.isExcluded(draft.path) && this.app.vault.getAbstractFileByPath(draft.path) instanceof TFile)
+  }
+
+  /** 这条对话里存过、他自己没再改的稿子，新的在前。 */
+  private latestDraftPaths(): string[] {
+    return this.plugin.autoSaveCached() ? [...new Set(this.keptDrafts().filter((draft) => !draft.touched).map((draft) => draft.path).reverse())] : []
+  }
+
+  /** 上一条回复就是存好的那份稿子，或者刚改的那一版。 */
+  private justWroteDraft(): boolean {
+    const last = this.talk().filter((message) => message.role === 'assistant').at(-1)
+    return this.latestDraftPaths().length > 0 && Boolean(last?.draftRevision || last?.savedDrafts?.some((draft) => !draft.failed && !draft.removedAt))
+  }
+
+  /** 存过的稿子和给 AI 的编号。 */
+  private markedDrafts(): { mark: string; draft: SavedDraft }[] {
+    const here = new Set(this.keptDrafts())
+    return this.talk().flatMap((message) => (message.savedDrafts ?? []).map((draft, index) => ({ mark: draftMark(message.id, index), draft })))
+      .filter((one) => here.has(one.draft))
+  }
+
+  /** 发送前看一眼：哪几份稿子存好以后他自己又改过。改过的，让 AI 先读现在的内容。 */
+  private async markTouchedDrafts(): Promise<void> {
+    if (!this.plugin.autoSaveCached()) return
+    for (const draft of this.keptDrafts()) {
+      const file = this.app.vault.getAbstractFileByPath(draft.path)
+      // 读不出来的当他改过：让 AI 先读，读不到它自己会说，不能因此连话都发不出去。
+      draft.touched = file instanceof TFile && !(await this.onDisk(draft.path, draft.hash)) ? true : undefined
+    }
+  }
+
+  /** 是在改前面存过的那份：换成“先看对比再改”的卡片，不再多存一份。 */
+  private async draftRevision(answer: string, question: string, words: string, goal = ''): Promise<{ card: string; from: NonNullable<WireMessage['draftFrom']> } | undefined> {
+    if (extractVaultOrganizePlan(answer).plan) return undefined
+    const { blocks: [written, more], cleanText } = extractCreateNoteBlocks(answer)
+    if (!written || more) return undefined
+    const said = this.wordsForDraft(question)
+    // 要不要另一份只看这一句（和它在回答的那个问题）：更早那句“再来一版”没写成，不能算到这一句头上。
+    const draft = revisionOf([question, ...(goal ? [goal] : [])], written, this.markedDrafts(), written.folder ? this.namedFolder(written.folder, words) : undefined)
+    const file = draft && this.app.vault.getAbstractFileByPath(draft.path)
+    if (!draft || !(file instanceof TFile)) return undefined
+    // 他自己又改过：AI 手里是旧稿，拿去整篇换会丢掉他改的。这一版当新稿另存，原来那份不动。
+    // 这会儿读不出来的也一样：AI 已经写好的新稿不能丢。
+    const now = await this.app.vault.read(file).catch(() => undefined)
+    if (now === undefined || draftHash(now) !== draft.hash) return undefined
+    // 一个字都没变：不是在改，存稿那一步会指回原来那份。
+    if (sameDraft(now, written.body, draft.asIs)) return undefined
+    const body = revisedBody(now, written.body, Boolean(draft.asIs), said.join('\n'))
+    if (body === undefined) return undefined
+    const plan: VaultOrganizePlan = {
+      title: `改《${draft.title}》`,
+      summary: '',
+      operations: [{ type: 'replace_note', path: draft.path, content: body }],
+      notes: [],
+    }
+    const card = [cleanText || '改好了，先看看改了哪几处。', '<<<VAULT_ORGANIZE_PLAN>>>', JSON.stringify(plan), '<<<VAULT_ORGANIZE_PLAN_END>>>'].join('\n')
+    // 太长、出不了对比卡的：不能把正文弄丢，这一版当新稿另存，原来那份不动。
+    const [change] = extractVaultOrganizePlan(card).plan?.operations ?? []
+    if (change?.type !== 'replace_note' || change.content !== body.trim()) return undefined
+    return { card, from: { title: draft.title, kind: draft.kind, hash: draft.hash, ...(draft.asIs ? { properties: ownProperties(now).frontmatter } : {}) } }
+  }
+
+  /** AI 说要放的文件夹，他真的说过才算。 */
+  private namedFolder(folder: string, said: string): string | undefined {
+    const agent = this.plugin.vaultAgent
+    const folders = this.app.vault.getAllLoadedFiles()
+      .filter((item): item is TFolder => item instanceof TFolder && Boolean(item.path) && item.path !== '/' && !agent.isProtected(item.path))
+      .map((item) => item.path)
+    const match = namedFolder(folder, said, folders)
+    return match && !agent.isProtected(match) ? match : undefined
+  }
+
+  /** 把回复里的新稿变成只新建笔记的方案；有一项不合适就整个不自动存，留给确认卡。 */
+  private newDraftPlan(text: string, said: string, confirmed = false): { plan: VaultOrganizePlan; drafts: Omit<SavedDraft, 'path' | 'hash'>[]; raw: string[]; chosen: boolean[]; revises: (string | undefined)[] } | undefined {
+    const agent = this.plugin.vaultAgent
+    const root = normalizePath(this.plugin.settings.outputFolder || 'AI霖子输出')
+    const named = (folder: string) => this.namedFolder(folder, said)
+    // raw 是 AI 写的原文；chosen 是这个文件夹是不是他点名的。
+    const notes: { path: string; content: string; title: string; kind?: string; raw: string; chosen: boolean; revises?: string }[] = []
+    const { plan: offered, cleanText } = extractVaultOrganizePlan(text)
+    const { blocks } = extractCreateNoteBlocks(cleanText)
+    // 两种交稿的写法混在一条里的，不自动存；点「存下来」存的是标记里的，方案另有自己的确认卡。
+    if (offered && blocks.length > 0 && !confirmed) return undefined
+    if (offered && blocks.length === 0) {
+      // 没有标记、只是长得像方案的文字不算；带改写、移动、成品的也不算。
+      if (!text.includes('<<<VAULT_ORGANIZE_PLAN>>>') || !agent.isNewNotesOnly(offered)) return undefined
+      // 先按 AI 写的原样去重再换算路径，和 draftContents 用的是同一份名单。
+      for (const operation of agent.resolvePlanPaths({ ...offered, operations: newNotes(offered) }).operations) {
+        if (operation.type !== 'create_note') continue
+        const at = operation.path.lastIndexOf('/')
+        const folder = operation.path.slice(0, Math.max(0, at))
+        const inside = folder === root || folder.startsWith(`${root}/`)
+        const path = `${inside ? folder : named(folder) ?? root}/${operation.path.slice(at + 1)}`
+        notes.push({
+          path,
+          content: operation.content,
+          title: operation.path.slice(at + 1).replace(/\.md$/iu, ''),
+          kind: inside ? draftKindOfFolder(folder.slice(root.length + 1)) : undefined,
+          raw: operation.content,
+          chosen: Boolean(named(folder)),
+        })
+      }
     } else {
-      // 生成期间切换对话时只更新发起任务的对话；已删除的对话不复活。
-      const saved = (await this.plugin.loadConvos()).find((item) => item.id === sessionId)
-      const message = saved?.messages.find((item) => item.id === id)
-      if (!saved || !message) return
-      message.illustrationDelivery = snapshot
-      await this.plugin.saveConvo({ ...saved, updatedAt: Date.now() })
+      for (const block of blocks) {
+        // 没写类型、类型不认识的是旧写法，照旧等他点确认。
+        if (!confirmed && !isKnownDraftKind(block.kind)) return undefined
+        const kind = draftKind(block.kind ?? '')
+        const output = composeOutput(this.plugin, { skill: '主对话', platform: kind.platform, title: block.title, body: block.body })
+        const chosen = block.folder ? named(block.folder) : undefined
+        const folder = chosen || (kind.folder ? `${root}/${kind.folder}` : output.folder)
+        // AI 自己写了属性的，原样存，不再在前面加一段。
+        const content = ownProperties(block.body).frontmatter ? `${block.body.trim()}\n` : output.content
+        notes.push({ path: `${folder}/${output.base}.md`, content, title: block.title, kind: kind.name, raw: block.body, chosen: Boolean(chosen), revises: block.revises })
+      }
+    }
+    if (notes.length === 0 || notes.length > AUTO_SAVE_MAX_NOTES) return undefined
+    const plan: VaultOrganizePlan = {
+      title: '存新稿', summary: '', notes: [], exact: true,
+      operations: notes.map(({ path, content }) => ({ type: 'create_note' as const, path, content })),
+    }
+    if (
+      agent.planDeniedPath(plan, this.vaultAccess) ||
+      // 客户档案存完还有同步 CRM 那几步，照旧由用户确认。
+      notes.some((note) => agent.isProtected(note.path) || (!confirmed && parseLocalCustomerProfile(note.path, note.content)))
+    ) return undefined
+    return { plan, drafts: notes.map(({ title, kind, content, raw }) => ({ title, ...(kind ? { kind } : {}), ...(content.trim() === raw.trim() ? { asIs: true as const } : {}) })), raw: notes.map((note) => note.raw), chosen: notes.map((note) => note.chosen), revises: notes.map((note) => note.revises) }
+  }
+
+  private async autoSaveDrafts(message: WireMessage, said: string, question: string): Promise<void> {
+    const text = message.parts.map((part) => part.text).join('')
+    const wanted = this.newDraftPlan(text, said)
+    if (!wanted) return
+    const forOthers = wanted.drafts.some((draft) => draftKind(draft.kind ?? '').public)
+    const customerHint = forOthers && this.talk().some((one) =>
+      one.readReceipt?.items.some((item) =>
+        item.kind !== 'search' && item.kind !== 'empty' && item.path !== undefined && looksLikeCustomerNote(item.path) && !this.isExcluded(item.path)))
+    // 这条对话里存过、现在还一字没变的（比如说了“继续”，AI 又交了一遍），指回原来那份，不再存。
+    // 他自己又改过的不算：文件里已经不是这份稿子了。他明说再存一份、或点名放到别的文件夹的，照存。
+    const folderOf = (path: string) => path.split('/').slice(0, -1).join('/')
+    const already: (SavedDraft | undefined)[] = []
+    for (const [index, draft] of wanted.drafts.entries()) {
+      const operation = wanted.plan.operations[index]
+      let same: SavedDraft | undefined
+      const marked = this.markedDrafts()
+      // 写了编号的只和那一份比：那份不在了、两份撞了编号，就当新的存，不认到别的上面去。
+      const meant = wanted.revises[index] ? new Set(marked.filter((one) => one.mark === wanted.revises[index]).map((one) => one.draft.path)) : undefined
+      for (const { draft: kept } of marked) {
+        if (meant && (meant.size !== 1 || !meant.has(kept.path))) continue
+        const file = this.app.vault.getAbstractFileByPath(kept.path)
+        if (kept.title !== draft.title || !(file instanceof TFile) || operation?.type !== 'create_note') continue
+        if (kept.kind && draft.kind && kept.kind !== draft.kind) continue
+        if (wantsAnother(this.wordsForDraft(question, '', message)) || (wanted.chosen[index] && folderOf(operation.path) !== folderOf(kept.path))) continue
+        const now = await this.app.vault.read(file).catch(() => undefined)
+        if (now !== undefined && draftHash(now) === kept.hash && sameDraft(now, wanted.raw[index], kept.asIs)) same = { ...kept, removedAt: undefined }
+      }
+      already.push(same)
+    }
+    await this.saveNewDrafts(message.id, wanted.plan, wanted.drafts, customerHint, already, extractVaultOrganizePlan(text).plan ? '点卡片上的确认按钮可以再试一次' : undefined)
+  }
+
+  /** 只新建：同名往后加序号。先记下要存到哪，写完再去掉“正在存”，中途断了也认得出来。 */
+  private async saveNewDrafts(
+    id: string, plan: VaultOrganizePlan, about: Omit<SavedDraft, 'path' | 'hash'>[], customerHint = false,
+    already: (SavedDraft | undefined)[] = [], again = '点「存下来」可以再试一次',
+  ): Promise<void> {
+    const sessionId = this.sessionId
+    const agent = this.plugin.vaultAgent
+    let written = false
+    let drafts: SavedDraft[] = []
+    this.plugin.savingDraftMessages.add(id)
+    try {
+      const free = agent.withFreeNames({ ...plan, operations: plan.operations.filter((_, index) => !already[index]) })
+      const fresh = free.operations.flatMap((operation) => operation.type === 'create_note'
+        ? [{ path: operation.path, hash: draftHash(`${operation.content.trim()}\n`) }] : [])
+      drafts = about.flatMap((one, index): SavedDraft[] => {
+        const saved = already[index]
+        if (saved) return [{ ...saved }]
+        const next = fresh.shift()
+        return next ? [{ ...one, ...next }] : []
+      })
+      await this.patchMessage(sessionId, id, (message) => {
+        message.savedDrafts = drafts.map((draft, index) => already[index] ? draft : { ...draft, saving: true as const })
+        if (customerHint) message.customerHint = true
+      })
+      if (free.operations.length > 0) await agent.applyPlan(free)
+      written = true
+      if (sessionId === this.sessionId && this.pendingVaultTask?.stage === 'previewed') {
+        this.vaultBatchToolResults.delete(this.pendingVaultTask.id)
+        this.pendingVaultTask = null
+      }
+      await this.patchMessage(sessionId, id, (message) => { message.savedDrafts = drafts })
+    } catch (error) {
+      if (written) return this.draftsWrittenButUnrecorded(error)
+      // 一份一份看：已经在硬盘上、没能退回去的算存好，只补没存上的，不会再多出一份。
+      const state = await this.draftsOnDisk(drafts.map((draft, index) => already[index] ? draft : { ...draft, saving: true as const }))
+      await this.patchMessage(sessionId, id, (message) => { message.savedDrafts = state }).catch((problem: unknown) => this.draftsWrittenButUnrecorded(problem))
+      new Notice(`${state ? '有稿子没存上' : '没能自动存下来'}：${error instanceof Error ? error.message : String(error)}\n${state ? '点「存下来」可以再试一次，只补没存上的那份' : again}。`, 9000)
+    } finally {
+      this.plugin.savingDraftMessages.delete(id)
+    }
+  }
+
+  /** 稿子已经存好，只是聊天记录没写进硬盘：不能说没存成，不然再点一次会多出一份。重开后按文件内容认回来。 */
+  private draftsWrittenButUnrecorded(error: unknown): void {
+    console.warn('[ai-linzi] draft record not saved:', error)
+    this.renderMessages()
+  }
+
+  /** 一次好几份、其中一份没存上的，只补那一份。 */
+  private async retryDraft(message: WireMessage, index: number, text: string, said: string): Promise<void> {
+    const sessionId = this.sessionId
+    const wanted = this.newDraftPlan(text, said, true)?.plan.operations[index]
+    if (wanted?.type !== 'create_note') throw new Error('这份稿子要放的地方你点过 ×，没有存。')
+    if (this.plugin.savingDraftMessages.has(message.id)) return
+    const first = message.savedDrafts?.[index]?.path
+    const operation = first ? { ...wanted, path: [...first.split('/').slice(0, -1), wanted.path.split('/').at(-1)].join('/') } : wanted
+    const free = this.plugin.vaultAgent.withFreeNames({ title: '存下来', summary: '', operations: [operation], notes: [], exact: true })
+    if (this.plugin.vaultAgent.planDeniedPath(free, this.vaultAccess)) throw new Error('这份稿子要放的地方你点过 ×，没有存。')
+    const [saved] = free.operations
+    if (saved.type !== 'create_note') return
+    const mark = (state: Partial<SavedDraft>) => this.patchMessage(sessionId, message.id, (one) => {
+      const draft = one.savedDrafts?.[index]
+      if (draft) Object.assign(draft, state)
+    })
+    let written = false
+    this.plugin.savingDraftMessages.add(message.id)
+    try {
+      // 先记下要存到哪，再写：这时又断电，重开后也认得出来，不会再补一份。
+      await mark({ path: saved.path, hash: draftHash(`${saved.content.trim()}\n`), failed: undefined, saving: true })
+      await this.plugin.vaultAgent.applyPlan(free)
+      written = true
+      await mark({ saving: undefined })
+    } catch (error) {
+      if (written) return this.draftsWrittenButUnrecorded(error)
+      await mark({ saving: undefined, failed: true })
+      throw error
+    } finally {
+      this.plugin.savingDraftMessages.delete(message.id)
+    }
+  }
+
+  private async onDisk(path: string, hash: string): Promise<boolean> {
+    const file = this.app.vault.getAbstractFileByPath(path)
+    return file instanceof TFile && draftHash(await this.app.vault.read(file).catch(() => '')) === hash
+  }
+
+  /** 正在存的那几份，一份一份看：内容对得上的才算存成；一份都没有就返回 undefined。 */
+  private async draftsOnDisk(drafts: SavedDraft[]): Promise<SavedDraft[] | undefined> {
+    const kept: SavedDraft[] = []
+    for (const draft of drafts) {
+      if (!draft.saving) { kept.push(draft); continue }
+      kept.push({ ...draft, saving: undefined, failed: await this.onDisk(draft.path, draft.hash) ? undefined : true })
+    }
+    return kept.some((draft) => !draft.failed) ? kept : undefined
+  }
+
+  /** 上次存到一半就关掉了。 */
+  private async settleInterruptedDrafts(sessionId: string, message: WireMessage): Promise<void> {
+    const kept = await this.draftsOnDisk(message.savedDrafts ?? [])
+    await this.patchMessage(sessionId, message.id, (one) => { one.savedDrafts = kept })
+  }
+
+  private async discardDraft(message: WireMessage, draft: SavedDraft): Promise<void> {
+    const sessionId = this.sessionId
+    const file = this.app.vault.getAbstractFileByPath(draft.path)
+    if (!(file instanceof TFile)) throw new Error('这份稿子已经移走或删掉了')
+    const touched = draftHash(await this.app.vault.read(file)) !== draft.hash
+    if (!(await confirmAction(this.app, {
+      title: '不要这份稿子',
+      message: `把《${file.basename}》移进回收站，聊天里的文字还在。` +
+        (touched ? '\n\n这篇存好以后又改过，改的内容会一起移走。'
+          : draft.revisedBy?.length ? '\n\n这篇后来按你说的改过，移走的是现在改好的这一版，不是这条消息里的初稿。' : ''),
+      confirmLabel: '移进回收站',
+      destructive: true,
+    }))) return
+    const path = draft.path
+    await this.app.fileManager.trashFile(file)
+    await this.patchMessage(sessionId, message.id, (one) => {
+      const gone = one.savedDrafts?.find((item) => item.path === path)
+      if (gone) gone.removedAt = Date.now()
+    })
+  }
+
+  /** 说了先别存、或者没存成的：全文照样写在聊天里，下面给一个存下来的按钮。 */
+  private renderUnsavedDrafts(body: HTMLElement, message: WireMessage, text: string, said: string): void {
+    const { blocks } = extractCreateNoteBlocks(text)
+    for (const block of blocks) {
+      const box = body.createDiv({ cls: 'ai-linzi-saved-draft' })
+      if (blocks.length > 1) box.createDiv({ text: block.title, cls: 'ai-linzi-saved-draft-title' })
+      void MarkdownRenderer.render(this.app, block.body, box.createDiv(), '', this)
+    }
+    const button = body.createDiv({ cls: 'ai-linzi-create-note-actions' })
+      .createEl('button', { text: blocks.length > 1 ? `存下来（${blocks.length} 篇）` : '存下来', cls: 'mod-cta' })
+    button.onclick = () => {
+      const wanted = this.newDraftPlan(text, said, true)
+      if (!wanted) {
+        new Notice('这份稿子要放的地方你点过 ×，没有存。', 7000)
+        return
+      }
+      button.disabled = true
+      void this.saveNewDrafts(message.id, wanted.plan, wanted.drafts)
+    }
+  }
+
+  private renderSavedDrafts(body: HTMLElement, message: WireMessage, text: string, said: string): void {
+    const contents = draftContents(text)
+    const drafts = message.savedDrafts ?? []
+    if (message.customerHint) {
+      body.createDiv({
+        text: '这次读取过像客户资料的文件，发布前请核对姓名、联系方式和能认出是谁的细节。',
+        cls: 'ai-linzi-saved-draft-hint',
+      })
+    }
+    for (const [index, draft] of drafts.entries()) {
+      const box = body.createDiv({ cls: 'ai-linzi-saved-draft' })
+      if (drafts.length > 1) box.createDiv({ text: draft.title, cls: 'ai-linzi-saved-draft-title' })
+      // 正文拿 --- 开头当分隔线的，前面空一行，不然 Obsidian 会当成属性藏起来。
+      const shown = ownProperties(contents[index] ?? '').body
+      void MarkdownRenderer.render(this.app, shown.startsWith('---') ? `\n${shown}` : shown, box.createDiv(), draft.path, this)
+      renderSavedDraftLine(box, draft, {
+        exists: (path) => this.app.vault.getAbstractFileByPath(path) instanceof TFile,
+        open: (path) => void this.app.workspace.openLinkText(path, '', 'tab'),
+        discard: (one) => this.discardDraft(message, one),
+        retry: () => this.retryDraft(message, index, text, said),
+      })
     }
   }
 
@@ -3970,7 +4590,7 @@ class ChatView extends ItemView {
       const localHasRichCards = Boolean(
         local?.messages.some((message) =>
           message.aiImageResult || message.imageResult || message.articleVideoReview || message.illustrationDelivery || message.articleIllustrationEditOffer ||
-            (message.vaultSources?.length ?? 0) > 0,
+            (message.vaultSources?.length ?? 0) > 0 || Boolean(message.ownText) || (message.savedDrafts?.length ?? 0) > 0 || (this.plugin.autoSaveCached() && Boolean(message.vaultActionId)),
         ),
       )
       // × 名单只存在本机；有名单的对话始终用本机这份，不能被云端副本把旧内容带回来。
@@ -4008,7 +4628,8 @@ class ChatView extends ItemView {
         latestLocal?.messages.some((message) => message.aiImageResult || message.imageResult),
       )
       const localHasVaultSources = Boolean(
-        latestLocal?.messages.some((message) => (message.vaultSources?.length ?? 0) > 0),
+        latestLocal?.messages.some((message) => (message.vaultSources?.length ?? 0) > 0 || Boolean(message.ownText) ||
+          (message.savedDrafts?.length ?? 0) > 0 || (this.plugin.autoSaveCached() && Boolean(message.vaultActionId))),
       )
       const localHasArticleVideoReview = Boolean(
         latestLocal?.messages.some((message) => message.articleVideoReview),
@@ -4073,6 +4694,10 @@ class ChatView extends ItemView {
     this.clearAuthorizedContent()
     let repairedInterruptedStatus = false
     this.messages = c.messages.map((message) => {
+      if (message.savedDrafts?.some((draft) => draft.saving) && !this.plugin.savingDraftMessages.has(message.id)) {
+        const interrupted = message
+        window.setTimeout(() => void this.settleInterruptedDrafts(this.sessionId, interrupted), 0)
+      }
       if (message.illustrationDelivery?.phase === 'running' &&
         !this.plugin.activeIllustrationDeliveries.has(message.illustrationDelivery.requestId)) {
         repairedInterruptedStatus = true
@@ -4242,6 +4867,7 @@ class ChatView extends ItemView {
           this.loadConvo(item.convo)
           return
         }
+        const epoch = ++this.restoreEpoch
         const convo = await this.plugin.loadCloudConvo(item.id, explicitConversationTitleState({
           ...(Object.prototype.hasOwnProperty.call(item, 'titleOverride')
             ? { titleOverride: item.titleOverride }
@@ -4249,6 +4875,11 @@ class ChatView extends ItemView {
           titleUpdatedAt: item.titleUpdatedAt,
         }))
         if (!convo) throw new Error('云端没有找到这条对话')
+        if (epoch !== this.restoreEpoch) {
+          // 等云端的时候，他已经在当前对话里接着发了消息：不能把正在写的回答换到那条对话里。
+          new Notice('你已经在当前对话里继续了，没有切换。要看那条历史，请再点一次。', 6000)
+          return
+        }
         this.loadConvo(convo)
       },
       async (item, nextTitle) => {
@@ -4343,8 +4974,27 @@ class ChatView extends ItemView {
       const root = normalizeScenePath(folder)
       return [...this.excludedPaths.keys()].find((path) => path.startsWith(`${root}/`))
     },
-    limitNotes: () => this.plugin.aiReadsFilesCached(),
+    limitNotes: () => this.plugin.aiReadsFilesCached() || this.plugin.autoSaveCached(),
+    reading: (path, callId) => this.rememberReading(path, callId),
     broadSearch: () => this.broadSearchTurn,
+  }
+
+  /** 这一轮第一次读每一篇时它是哪一版：分几次读的，前后不是同一版就拼不成一篇。 */
+  private readonly readVersions = new Map<string, string>()
+  /** 每一次读的时候，文件是哪一版（按调用编号）。 */
+  private readonly readStats = new Map<string, VaultWriteSnapshot>()
+
+  private fileVersion(path: string): string {
+    const stat = this.plugin.vaultFileStat(path)
+    return stat ? `${stat.mtime}:${stat.size}` : ''
+  }
+
+  /** 读正文之前先记：读的工夫它又被改了，也认得出 AI 手里的是旧的。 */
+  private rememberReading(path: string, callId?: string): void {
+    const key = normalizeScenePath(path)
+    if (!this.readVersions.has(key)) this.readVersions.set(key, this.fileVersion(path))
+    const stat = callId ? this.plugin.vaultFileStat(path) : null
+    if (callId && stat) this.readStats.set(callId, stat)
   }
 
   deniesNote(path: string): boolean {
@@ -4499,6 +5149,8 @@ class ChatView extends ItemView {
     const sameTitle = [this.starterNotePath, this.plugin.rememberCurrentMarkdownFile()?.path, this.previousNotePath(), ...this.authorizedContentPaths]
       .filter((path): path is string => Boolean(path) && normalizeScenePath(path as string) !== key && sceneFileTitle(path as string) === sceneFileTitle(key))
     return this.talk().some((message) => {
+      // 自动存下来的稿子，全文就在聊天里。
+      if (message.savedDrafts?.some((draft) => normalizeScenePath(draft.path) === key)) return true
       if (message.parts.some((part) => mentionsSceneFile(part.text, key, { longerNames, sameTitle }))) return true
       // 技能会读自己文件夹里的参考文件，这些读取不在回执里。
       if ([message.localSkillPath, message.skillUpdatePendingPath, message.skillUpdateOffer?.prepared.entryPath]
@@ -4657,7 +5309,8 @@ class ChatView extends ItemView {
         currentPath: atSend.currentPath && exists(atSend.currentPath) ? atSend.currentPath : undefined,
         attachmentPaths: atSend.attachmentPaths.filter(exists),
         previousPath: atSend.previousPath && exists(atSend.previousPath) ? atSend.previousPath : undefined,
-        foundPaths: foundPaths.filter(exists),
+        // 刚存的稿子也列上：转去文件通道时，AI 才知道“它”是哪一份。
+        foundPaths: [...this.latestDraftPaths().slice(0, 2), ...foundPaths].filter(exists),
         isDenied: this.vaultAccess.isDenied,
       }),
       currentExcluded: Boolean(atSend.currentPath && this.isExcluded(atSend.currentPath)),
@@ -4678,6 +5331,7 @@ class ChatView extends ItemView {
       return
     }
     this.starterNotePath = file.path
+    this.starterNoteFile = file
     this.refreshAuthorizedContentUi()
   }
 
@@ -4703,6 +5357,7 @@ class ChatView extends ItemView {
 
   private recentCurrentNotePath(): string | undefined {
     for (const message of this.talk().slice(-6).reverse()) {
+      if (message.ownText?.lock) return this.isExcluded(message.ownText.lock) ? undefined : message.ownText.lock
       const sources = message.vaultSources ?? []
       const path = selectLockedConversationSource(sources)
       if (!path) continue
@@ -4711,6 +5366,37 @@ class ChatView extends ItemView {
       return attached || this.isExcluded(path) ? undefined : path
     }
     return undefined
+  }
+
+  private async isPartOfNote(passage: string, path: string | undefined): Promise<boolean> {
+    const file = path && !this.isExcluded(path) ? this.app.vault.getAbstractFileByPath(path) : undefined
+    return file instanceof TFile && file.extension.toLowerCase() === 'md' &&
+      comesFromNote(passage, await this.app.vault.cachedRead(file))
+  }
+
+  /** 「改这篇，参考《某某》」：篇名对得上、库里只有一篇时一起带上；对不上就告诉他，不装作看过。 */
+  private referencedNotes(text: string, targetPath: string): string[] {
+    const target = sceneFileTitle(targetPath)
+    const titles = referencedTitles(text).filter((title) => title !== target)
+    if (titles.length === 0) return []
+    // 正在改的那篇、PDF、Word 都不会一起带上，但名字相近就说不准是哪份，判断时要算进去。
+    const files = this.app.vault.getFiles().map((file) => file.path)
+    const paths = files.filter((path) => path !== targetPath && path.toLowerCase().endsWith('.md') && !isProtectedVaultPath(path, this.plugin.settings.localSkillsFolder))
+    const { found, unclear, near } = findReferenced(titles, paths, text, target, files)
+    const allowed = found.filter((path) => !this.isExcluded(path) && !refusesFile(text, path, files))
+    if (unclear.length > 0) {
+      new Notice(`没能确定你要参考的${unclear.map((title) => `《${title}》`).join('')}是哪一篇，这一轮没有带上它。写上完整路径就能认出来，比如《${near[0] ? `${near[0].includes('/') ? '' : '/'}${near[0]}` : '文件夹/文件名'}》。`, 9000)
+    }
+    return allowed
+  }
+
+  /** 上一轮处理的是贴在话里的文字：接着说「再短一点」「继续改这段」，指的是那段话，不是哪篇笔记。 */
+  private lastTurnWasOwnText(): boolean {
+    for (const message of this.talk().slice(-6).reverse()) {
+      if (message.ownText) return true
+      if (selectLockedConversationSource(message.vaultSources ?? [])) return false
+    }
+    return false
   }
 
   private async currentNoteContext(
@@ -4729,6 +5415,7 @@ class ChatView extends ItemView {
       : this.plugin.rememberCurrentMarkdownFile()
     if (!file) return undefined
     if (this.isExcluded(file.path)) throw new Error(EXCLUDED_CURRENT_NOTE_MESSAGE)
+    this.rememberReading(file.path)
     const text = await this.app.vault.cachedRead(file)
     if (!text.trim()) return undefined
     return { filename: file.name, text, path: file.path }
@@ -5354,23 +6041,28 @@ class ChatView extends ItemView {
     currentNotePath?: string,
     /** AI 自己决定读哪篇时，库里的附件只给标题；电脑里的表格仍随消息带上。 */
     uploadsOnly = false,
+    /** 这句话里点名要参考的笔记；和附件一样算数量和字数，但不留到下一轮。 */
+    referenced: string[] = [],
   ): Promise<{ items: { filename: string; path: string; text: string }[] } | undefined> {
     if (
       this.authorizedContentPaths.length === 0 &&
+      referenced.length === 0 &&
       this.uploadedSpreadsheetAttachments.length === 0
     ) return undefined
     const capabilities = await this.plugin.getCapabilities()
     if (capabilities.tier !== 'pro' && capabilities.tier !== 'business') {
+      if (this.authorizedContentPaths.length === 0 && this.uploadedSpreadsheetAttachments.length === 0) return undefined
       this.clearAuthorizedContent()
       throw new Error('多笔记与文件夹授权是 Pro 及以上会员功能')
     }
     const limits = this.authorizedContentLimits(capabilities)
     const items: { filename: string; path: string; text: string }[] = []
     let totalChars = 0
-    for (const path of uploadsOnly ? [] : this.authorizedContentPaths) {
+    for (const path of uploadsOnly ? [] : new Set([...this.authorizedContentPaths, ...referenced])) {
       if (path === currentNotePath || this.isExcluded(path)) continue
       const file = this.app.vault.getAbstractFileByPath(path)
       if (!(file instanceof TFile)) continue
+      this.rememberReading(file.path)
       const text = (await readLocalDocumentText(this.app, file, limits.maxPerFileChars, 'chat')).text
       if (!text.trim()) continue
       if (text.length > limits.maxPerFileChars) {
@@ -5443,13 +6135,24 @@ class ChatView extends ItemView {
       },
       [skillName],
     )
-    if (resolution.status === 'ambiguous') {
+    let path = resolution.status === 'locked' ? resolution.path : ''
+    const matched = resolution.status === 'ambiguous' ? resolution.paths : path ? [path] : []
+    const everyFile = this.app.vault.getFiles().map((file) => file.path)
+    if (this.plugin.workTargetCached() && matched.length > 0 && matched.every((found) => refusesFile(question, found, everyFile))) {
+      // 对上的正是他说了不要读的：另一份被清楚写出来才改用另一份，否则这一轮不带文件。
+      const other = otherNamedFile(question, files.map((file) => file.path), everyFile)
+      if (!other) {
+        if (namesAnotherFile(question, files.map((file) => file.path))) new Notice('没能确定你要处理的是哪一份，这一轮没有带文件。写成“只处理 归档/清单.md”这样的完整路径，要求另起一句，就能认出来。', 9000)
+        return undefined
+      }
+      path = other
+    } else if (resolution.status === 'ambiguous') {
       throw new Error(
         `Skill《${skillName}》只允许读取一份文件，但你的说法匹配到多份：` +
           `${resolution.paths.join('、')}。请补充完整 Vault 路径后重试。`,
       )
     }
-    if (resolution.status === 'missing') {
+    if (!path) {
       if (localSkillQuestionNamesInputFile(question)) {
         throw new Error(
           `Skill《${skillName}》只允许读取你点名的一份文件，但没有唯一找到它。` +
@@ -5458,9 +6161,9 @@ class ChatView extends ItemView {
       }
       return undefined
     }
-    const file = this.app.vault.getAbstractFileByPath(resolution.path)
+    const file = this.app.vault.getAbstractFileByPath(path)
     if (!(file instanceof TFile)) {
-      throw new Error(`已锁定的文件刚刚被移动或删除：${resolution.path}`)
+      throw new Error(`已锁定的文件刚刚被移动或删除：${path}`)
     }
     let maxChars = 20_000
     try {
@@ -5470,9 +6173,13 @@ class ChatView extends ItemView {
       // 能力接口临时不可用时使用 Starter 的单文件保守上限；服务端仍会做最终校验。
     }
     if (this.isExcluded(file.path)) throw new Error(EXCLUDED_CURRENT_NOTE_MESSAGE)
+    this.rememberReading(file.path)
     const result = await readLocalDocumentText(this.app, file, maxChars, 'skill')
     return { filename: file.name, text: result.text.trim(), path: file.path }
   }
+
+  /** 这一步重来时附在他最后一句话后面的提醒，只发给 AI，不显示、不存。 */
+  private retryReminder = ''
 
   /** 本地候选图片元数据绝不传给主对话；云端只收到标准 UIMessage。 */
   private messagesForApi(): WireMessage[] {
@@ -5482,7 +6189,12 @@ class ChatView extends ItemView {
       .filter((message) =>
         !message.localSkillStatus && !message.localSkillChoice &&
           !message.articleVideoReview && !message.articleVideoTurn && !message.illustrationDelivery)
-      .map(({ id, role, parts }) => ({ id, role, parts }))
+      .map(({ id, role, parts, savedDrafts }, index, talk) => ({
+        id, role,
+        // 怎么改只在最后一条记录里说一遍。
+        parts: savedDrafts?.length ? withSavedRecord({ id, parts }, savedDrafts, !talk.slice(index + 1).some((later) => later.savedDrafts?.length))
+          : this.retryReminder && role === 'user' && index === talk.length - 1 ? [...parts, { type: 'text', text: this.retryReminder }] : parts,
+      }))
   }
 
   /**
@@ -5803,6 +6515,7 @@ class ChatView extends ItemView {
       // 能力接口短暂不可用时使用 Starter 保守上限；不改换已锁定的源文件。
     }
     if (this.isExcluded(file.path)) throw new Error(EXCLUDED_CURRENT_NOTE_MESSAGE)
+    this.rememberReading(file.path)
     const result = await readLocalDocumentText(this.app, file, maxChars, 'skill')
     return { filename: file.name, text: result.text.trim(), path: file.path }
   }
@@ -5868,14 +6581,23 @@ class ChatView extends ItemView {
   }
 
   /** 取得上一条可直接写入 Markdown 的 AI 正文；所有本机协议块都先剥离。 */
-  private lastAssistantContentForReplace(): string | undefined {
+  private lastAssistantContentForReplace(question: string): string | undefined {
     for (const message of this.talk().slice(0, -1).reverse()) {
       if (message.role !== 'assistant' || message.imageResult || message.aiImageResult) continue
       const raw = message.parts.map((part) => part.text).join('')
+      // 自动存过的稿子，正文在标记块里；拿块外面那句“写好了”去覆盖笔记就全错了。
+      const saved = message.savedDrafts?.length || message.draftRevision ? draftContents(raw) : []
+      if (saved.length > 1) {
+        const at = pickDraft(question, saved.map((_, index) => message.savedDrafts?.[index]?.title ?? ''))
+        if (at === undefined) throw new Error(`刚才一次写了 ${saved.length} 份稿子，说一下用第几份，例如“用刚才第一份覆盖当前笔记”`)
+        saved.splice(0, saved.length, saved[at])
+      }
+      // 正文拿 --- 开头当分隔线的，换成同样意思的 ***：不然会被当成属性，剥掉一段或者写不进去。
+      if (saved.length > 0) return prepareWechatArticle(ownProperties(saved[0]).body.trimStart().replace(/^---(?=\r?\n)/u, '***')).body.trim()
       const vault = extractVaultOrganizePlan(raw)
       const skill = extractPluginSkillSuggestions(vault.cleanText, '')
       const localSkill = extractCreateLocalSkillBlocks(skill.cleanText)
-      const note = extractCreateNoteBlocks(localSkill.cleanText)
+      const note = extractCreateNoteBlocks(localSkill.cleanText, this.readsDraftMarks())
       const folders = extractCreateFolderBlocks(note.cleanText)
       const patch = parseNotePatch(folders.cleanText)
       const clean = (patch?.displayText ?? folders.cleanText).trim()
@@ -6140,12 +6862,17 @@ class ChatView extends ItemView {
     // 发送这一刻手边有哪些文件，在任何等待之前就定下来；之后切换标签页不会换成别的。
     const atSend = {
       currentPath: this.plugin.rememberCurrentMarkdownFile()?.path,
+      currentFile: this.plugin.rememberCurrentMarkdownFile(),
       attachmentPaths: [...this.authorizedContentPaths],
       previousPath: this.previousNotePath(),
       lastSourced: this.lastSourcedTurn(),
       starterPath: this.starterNotePath,
+      starterFile: this.starterNoteFile,
     }
+    this.readVersions.clear()
+    this.readStats.clear()
     this.starterNotePath = ''
+    this.starterNoteFile = undefined
     const ledger = new ReadLedger()
     this.activeTurnLedger = ledger
     this.activeTurnPaths = new Set(
@@ -6483,7 +7210,7 @@ class ChatView extends ItemView {
         localSkillMatch.kind === 'matched' && localSkillMatch.automatic === true
       // Skill 的输出方式是默认值；用户本轮明确说“只读取/先不要写入”时，
       // 仍调用同一 Skill 搜索和读取，但本轮降为聊天回答，不进入任何写入通道。
-      const localSkillTurnPolicy = localSkill
+      let localSkillTurnPolicy = localSkill
         ? resolveLocalSkillTurnPolicy(localSkill.output, text)
         : undefined
       const localSkillHasPrimaryInput = Boolean(
@@ -6501,7 +7228,7 @@ class ChatView extends ItemView {
       const currentNoteSourceDenied =
         allUserContentSourceDenied || isCurrentNoteSourceExplicitlyDenied(text)
       // “处理当前笔记”按钮锁定的那一篇；用户在同一句里又说不用它时，以说的为准。
-      const starterPath = currentNoteSourceDenied ? '' : atSend.starterPath
+      let starterPath = currentNoteSourceDenied ? '' : atSend.starterPath
       const currentNoteReference = starterPath
         ? 'active'
         : currentNoteSourceDenied
@@ -6510,6 +7237,15 @@ class ChatView extends ItemView {
       // 由 AI 自己决定读哪篇：普通文字对话只带文件标题，不预先带任何正文。
       // 直接改当前笔记、换配图、整篇覆盖、删除这几条已有专用确认流程的路不变。
       const aiReadsFiles = await this.plugin.aiReadsFiles(turnAbort.signal)
+      await this.markTouchedDrafts()
+      // 等待时它改了名就跟着走；原位置换成了别的文件，就当它已经移走，不拿别的顶上。
+      if (starterPath && this.plugin.workTargetCached() && this.app.vault.getAbstractFileByPath(starterPath) !== atSend.starterFile) {
+        const file = atSend.starterFile
+        if (!file || this.app.vault.getAbstractFileByPath(file.path) !== file) {
+          throw new Error(`《${sceneFileTitle(starterPath)}》已经移动、改名或是空白笔记，没有发送。请重新打开它再试。`)
+        }
+        starterPath = file.path
+      }
       const noteShortcutTurn =
         Boolean(starterPath) ||
         singleIllustrationIntent ||
@@ -6522,6 +7258,25 @@ class ChatView extends ItemView {
           isNoteEditIntent(withoutNegatedEdits(text)) &&
           !isStructuredNoteWriteIntent(text)
         )
+      // 要处理的文字就贴在这句话里（或接着改上一轮贴的那段）：技能只拿这段话，不带打开的、也不带锁定的笔记。
+      const splitsTarget = aiReadsFiles && Boolean(localSkill) && this.plugin.workTargetCached() &&
+        localSkill?.name !== CONSULTATION_WORKFLOW_SKILL_NAME && !starterPath && !currentNoteSourceDenied &&
+        !skillCreatorTurn && !skillUpdaterTurn && !consultationWorkflowTaskTurn && !singleIllustrationIntent && !illustrationEdit
+      const updatesNote = localSkillTurnPolicy?.output === 'update-current-note'
+      // 发送那一刻打开的那份文件：等待时改了名就跟着走，原位置换成别的文件不算。
+      const openedFile = atSend.currentFile
+      const openedPath = openedFile && this.app.vault.getAbstractFileByPath(openedFile.path) === openedFile ? openedFile.path : undefined
+      const targetPath = starterPath || (currentNoteReference === 'locked'
+        ? recentCurrentNotePath
+        : currentNoteReference === 'active' || updatesNote ? openedPath : undefined)
+      const pasted = splitsTarget ? carriedText(text) : undefined
+      const usesOwnText = splitsTarget && (pasted
+        ? !(updatesNote && await this.isPartOfNote(pasted, targetPath))
+        : (currentNoteReference !== 'none' || updatesNote) && !namesCurrentNote(text) &&
+          !localSkillQuestionNamesConcreteInputFile(text) && this.lastTurnWasOwnText())
+      if (usesOwnText && updatesNote && localSkillTurnPolicy) {
+        localSkillTurnPolicy = { ...localSkillTurnPolicy, output: 'chat', forceOrganize: false }
+      }
       const sceneTurn =
         aiReadsFiles &&
         !localSkill &&
@@ -6544,6 +7299,7 @@ class ChatView extends ItemView {
         !skillUpdaterTurn &&
         !consultationWorkflowTaskTurn &&
         !currentNoteSourceDenied &&
+        !usesOwnText &&
         (
           currentNoteReference !== 'none' ||
           singleIllustrationIntent ||
@@ -6556,7 +7312,9 @@ class ChatView extends ItemView {
         ? await this.consultationWorkflowSourceContext(consultationWorkflowSourcePath)
         : currentNoteRequested
           ? await this.currentNoteContext(
-              starterPath || (currentNoteReference === 'locked' ? recentCurrentNotePath : undefined),
+              starterPath || (currentNoteReference === 'locked' ? recentCurrentNotePath : undefined) ||
+                // 发送那一刻打开的是哪篇就是哪篇；等待的时候切了标签页也不换。
+                (this.plugin.workTargetCached() ? openedPath ?? '-' : undefined),
             )
           : undefined
       if (consultationWorkflowTaskTurn && !noteContext) {
@@ -6564,6 +7322,11 @@ class ChatView extends ItemView {
           '没有读取到这个咨询闭环第 1 步锁定的原始材料。' +
             '如果文件已移动或删除，请回到第 1 步重新选择这份逐字稿。',
         )
+      }
+      // 接着要发的正好是他说了不要读的那篇：停下问清楚，不替他猜。
+      if (currentNoteRequested && targetPath && aiReadsFiles && this.plugin.workTargetCached() &&
+        refusesFile(text, targetPath, this.app.vault.getFiles().map((file) => file.path))) {
+        throw new Error(`你说了不要读《${sceneFileTitle(targetPath)}》，它正是现在要处理的那篇，所以没有发送。要处理它，去掉这半句再发一次；要处理别的，先点开那一篇。`)
       }
       if (starterPath && currentNoteRequested && !noteContext) {
         throw new Error(`《${sceneFileTitle(starterPath)}》已经移动、改名或是空白笔记，没有发送。请重新打开它再试。`)
@@ -6583,6 +7346,7 @@ class ChatView extends ItemView {
         localSkill &&
         localSkillHasPrimaryInput &&
         !noteContext &&
+        !usesOwnText &&
         !allUserContentSourceDenied &&
         (
           !currentNoteSourceDenied ||
@@ -6608,7 +7372,7 @@ class ChatView extends ItemView {
       // 覆盖当前笔记。专用 Skill Creator 回合必须跳过正文替换快捷通道。
       if (!skillCreatorTurn && !skillUpdaterTurn && isFullCurrentNoteReplaceIntent(text)) {
         if (!noteContext) throw new Error('没有读取到要覆盖的当前笔记')
-        const replacement = this.lastAssistantContentForReplace()
+        const replacement = this.lastAssistantContentForReplace(text)
         if (!replacement) {
           throw new Error('没有找到可用于覆盖的上一条 AI 正文，请先让 AI 生成完整成稿')
         }
@@ -6647,9 +7411,16 @@ class ChatView extends ItemView {
       }
       // 受限 Skill 的权限合同是“恰好一份输入”。即使附件栏里还保留着上一轮资料，
       // 本轮也不能顺带发送；附件不清空，下一次普通对话仍可继续使用。
+      const referenced = noteContext && aiReadsFiles && this.plugin.workTargetCached() && currentNoteReference !== 'none' &&
+        !localSkillHasPrimaryInput && !skillUpdaterTurn && !consultationWorkflowTaskTurn && !starterWithAttachments
+        ? this.referencedNotes(text, noteContext.path)
+        : []
       const authorizedContent = localSkillHasPrimaryInput || skillUpdaterTurn
         ? undefined
-        : await this.authorizedContentContext(noteContext?.path, sceneTurn || starterWithAttachments)
+        : await this.authorizedContentContext(noteContext?.path, sceneTurn || starterWithAttachments, referenced)
+      if (referenced.some((path) => authorizedContent?.items.some((item) => item.path === path))) {
+        new Notice(`已一起带上你点名参考的${referenced.map((path) => `《${sceneFileTitle(path)}》`).join('')}`, 4500)
+      }
       const scene = sceneTurn
         ? await this.buildSceneTurn(atSend)
         : starterScene
@@ -6813,6 +7584,7 @@ class ChatView extends ItemView {
       let skillUpdateOffer: SkillUpdateOfferState | undefined
       let localSkillRunIds: string[] | undefined
       let successfulCloudWriteTools: string[] | undefined
+      let staleWrite: string | undefined
       let weeklyBusinessScan: WeeklyBusinessScanState | undefined
       let answerSources = [
         ...(noteContext
@@ -6835,6 +7607,7 @@ class ChatView extends ItemView {
           localSkillRunIds?: string[]
           successfulCloudWriteTools?: string[]
           weeklyBusinessScan?: WeeklyBusinessScanState
+          staleWrite?: string
         }
         try {
           const vaultAgentInput = {
@@ -6875,7 +7648,7 @@ class ChatView extends ItemView {
           }
           agentResult = localSkill?.name === WEEKLY_BUSINESS_DASHBOARD_SKILL_NAME
             ? await this.runWeeklyBusinessDashboard(vaultAgentInput)
-            : await this.runVaultAgentLoop(vaultAgentInput)
+            : await this.runVaultAgentLoop(vaultAgentInput).finally(() => { this.retryReminder = '' })
         } catch (error) {
           // 活动流定格为中断原因后再抛出，交由统一错误气泡处理。
           this.activityEnd('error', error instanceof Error ? error.message : String(error))
@@ -6889,6 +7662,7 @@ class ChatView extends ItemView {
         }
         localSkillRunIds = agentResult.localSkillRunIds
         successfulCloudWriteTools = agentResult.successfulCloudWriteTools
+        staleWrite = agentResult.staleWrite
         weeklyBusinessScan = agentResult.weeklyBusinessScan
         if (!weeklyBusinessScan && localSkill?.name === WEEKLY_BUSINESS_DASHBOARD_SKILL_NAME) {
           // 大结果在 Obsidian/WebView 接缝丢掉附加元数据时，从同一次已完成快照
@@ -7003,8 +7777,11 @@ class ChatView extends ItemView {
           '前四步已经完成。现在打开客户咨询简报生成窗口，并继续使用最初锁定的咨询材料。'
       }
       const answerPlan = extractVaultOrganizePlan(answer)
-      if (answerPlan.plan && extractCreateNoteBlocks(answer).blocks.length > 0) {
-        answer = extractCreateNoteBlocks(answer).cleanText
+      const doubled = answerPlan.plan ? extractCreateNoteBlocks(answer, this.readsDraftMarks()).blocks : []
+      // 内容不一样的是两份稿子：剥掉就看不见了，留着。
+      const planned = (answerPlan.plan?.operations ?? []).map((operation) => 'content' in operation ? ownProperties(operation.content).body.trim() : '')
+      if (doubled.length > 0 && (!this.plugin.autoSaveCached() || doubled.every((block) => planned.includes(ownProperties(block.body).body.trim())))) {
+        answer = extractCreateNoteBlocks(answer, this.readsDraftMarks()).cleanText
       }
       const vaultQuestion = extractVaultQuestion(answer)
       if (vaultQuestion.invalid) {
@@ -7029,7 +7806,13 @@ class ChatView extends ItemView {
       const skillUpdatePendingPath = skillUpdaterTurn && !skillUpdateOffer && !answer.startsWith('⚠️')
         ? skillUpdateTarget?.path
         : undefined
-      const pendingVaultPlan = extractVaultOrganizePlan(visibleAnswer).plan
+      const draftWords = [...this.wordsForDraft(text, unansweredVaultQuestion?.question.goal), localSkill?.fullContent ?? ''].join('\n')
+      const mayAutoSave = this.mayAutoSave(visibleAnswer, text, unansweredVaultQuestion?.question.goal) && !this.pendingVaultTask?.batch &&
+        localSkill?.name !== CONSULTATION_WORKFLOW_SKILL_NAME && !localSkillContext?.templatePath &&
+        !skillCreatorTurn && !skillUpdaterTurn
+      const revision = mayAutoSave ? await this.draftRevision(visibleAnswer, text, draftWords, unansweredVaultQuestion?.question.goal) : undefined
+      const finalAnswer = revision?.card ?? visibleAnswer
+      const pendingVaultPlan = extractVaultOrganizePlan(finalAnswer).plan
       const consultationWorkflowTaskCreatedAt =
         (consultationWorkflowTaskTurn || localSkill?.name === CONSULTATION_WORKFLOW_SKILL_NAME) &&
         successfulCloudWriteTools?.includes('addTask')
@@ -7038,14 +7821,19 @@ class ChatView extends ItemView {
       this.messages.push({
         id: uid(),
         role: 'assistant',
-        parts: [{ type: 'text', text: visibleAnswer }],
+        parts: [{ type: 'text', text: finalAnswer }],
+        draftRevision: revision ? true : undefined,
+        draftFrom: revision?.from,
         vaultSources: answerSources,
+        // 只记原来那套规矩这一轮会锁定的那篇，不替旧的锁定续期。
+        ownText: usesOwnText ? { ...(targetPath ? { lock: targetPath } : {}) } : undefined,
         openNotePath: aiReadsFiles && answerSources?.length ? atSend.currentPath ?? '' : undefined,
         readReceipt: aiReadsFiles
           ? { ...(answer.startsWith('⚠️') ? { hidden: true as const } : {}), ...ledger.toReceipt() }
           : undefined,
         vaultWriteSnapshots: pendingVaultPlan
-          ? this.plugin.captureVaultWriteSnapshots(pendingVaultPlan)
+          ? this.plugin.captureVaultWriteSnapshots(revision ? { ...pendingVaultPlan, exact: true } : pendingVaultPlan)
+              .map((one) => staleWrite && normalizeScenePath(one.path) === staleWrite ? { ...one, mtime: 0 } : one)
           : undefined,
         localSkillRunIds,
         localSkillPath: localSkill?.path,
@@ -7080,7 +7868,9 @@ class ChatView extends ItemView {
         )
         if (origin) origin.consultationWorkflowTaskCompletedAt = consultationWorkflowTaskCreatedAt
       }
+      const answered = this.messages[this.messages.length - 1]
       await this.persistNow()
+      if (mayAutoSave && !revision) await this.autoSaveDrafts(answered, draftWords, text)
       await this.syncCurrentConversationTitleIfNeeded()
       if (consultationBriefAction.requested && !answer.startsWith('⚠️')) {
         this.renderMessages()
@@ -8114,6 +8904,8 @@ class ChatView extends ItemView {
     localSkillRunIds?: string[]
     successfulCloudWriteTools?: string[]
     weeklyBusinessScan?: WeeklyBusinessScanState
+    /** 这一篇在 AI 读的中间又改过：方案照样给他看，但不能确认。 */
+    staleWrite?: string
   }> {
     throwIfAborted(input.signal)
     let recoverableNative = !input.localSkillContext && !requiresWebSearchNativeRouting(input.question) && input.vaultAccess
@@ -8133,6 +8925,14 @@ class ChatView extends ItemView {
       question: input.question, updatedAt: Date.now(), round: 0, snapshots: [], reads: {}, plan: [], summaries: {}, drafts: {},
       ...(input.scene ? { scene: input.scene.files } : {}) })
     const ledger = input.ledger ?? new ReadLedger()
+    // 真正发给 AI 的正文。插件自己在本机核对读到的不算，整篇改写前看的是这一份。
+    let seenByAi = new ReadLedger()
+    const seenVersion = new Map<string, string>()
+    const versionOf = (path: string): string => this.fileVersion(path)
+    /** AI 看到它时是哪一版；分几段读的中间他又改过，前后就拼不成一篇。 */
+    const noteSeen = (paths: Iterable<string>): void => {
+      for (const path of paths) if (!seenVersion.has(path)) seenVersion.set(path, this.readVersions.get(path) ?? versionOf(path))
+    }
     // 续跑沿用开始时锁定的代号，@1 不会变成现在打开的另一篇。
     const sceneFiles = (journal?.scene ?? input.scene?.files ?? []).filter((file) => !this.isExcluded(file.path))
     // 续跑的清单是开始时锁定的，和现在打开哪篇、上次查了什么无关，不提醒。
@@ -8218,8 +9018,18 @@ class ChatView extends ItemView {
     let lookupNudged = false
     let snippetNudged = false
     let editsNamedNote = false
+    // 稿子已经放在标记里交出来了，不用再催方案。要 Word、PPT 这类成品的、批量任务不算。
+    const deliversDraft = (answer: string): boolean =>
+      this.plugin.autoSaveCached() && !batchMode && input.localSkill?.output !== 'create-artifact' &&
+      ![input.question, input.resumeQuestion?.goal, taskContinuation ? this.pendingVaultTask?.goal : undefined].some((said) => said && asksForFile(said)) &&
+      extractCreateNoteBlocks(answer).blocks.length > 0
+    // 新稿放在标记里也是普通回答：该先翻笔记的照样提醒，不能因为带了标记就放过。
+    const delivered = (answer: string): boolean =>
+      deliversProtocol(this.plugin.autoSaveCached() ? withoutDraftMarkers(answer) : answer)
     const searchFirst = (): boolean => Boolean(input.scene) && !batchMode && !input.localSkill && this.plugin.searchFirstCached()
     let countReminded = false
+    /** AI 要为“再短一点”这种话转去文件通道时，先让它在聊天里改一次。 */
+    let draftNudged = false
     let deferredReminders = 0
     let errandReminders = 0
     let sceneClaimUnfixed = false
@@ -8241,6 +9051,8 @@ class ChatView extends ItemView {
     const verifiedWritePaths = new Set<string>()
     const seenVaultReadCallSignatures = new Set<string>()
     let lastText = ''
+    /** 下一次纠正是让 AI 接着读，不是催它交方案。 */
+    let needsReading = false
     let pendingRetryReason: VaultAnswerRetryReason | undefined
     let emptyStreak = 0
     // 本机结果预算（2026-08-18 开放到 36 万字符）：满了不再报错断头，
@@ -8315,14 +9127,23 @@ class ChatView extends ItemView {
       }
       const requestId = uid()
       let lastError: unknown
+      let askedAgain = false
       for (let attempt = 1; attempt <= 3; attempt += 1) {
         throwIfAborted(input.signal)
         try {
-          return await this.plugin.api('/api/plugin/v1/vault-native/step', {
+          const data = await this.plugin.api('/api/plugin/v1/vault-native/step', {
             method: 'POST',
             signal: input.signal,
             body: { ...body, requestId },
           })
+          // AI 偶尔什么都没写、也没说要用哪个工具。用同一个编号再要一次（只记一次账），还空就往下报。
+          if (!askedAgain && isEmptyNativeStep(data)) {
+            askedAgain = true
+            this.activityCurrent('AI 这一步没有写出内容，再要一次…')
+            attempt -= 1
+            continue
+          }
+          return data
         } catch (error) {
           if (isAbortError(error) || input.signal?.aborted) throw error
           lastError = error
@@ -8946,16 +9767,27 @@ class ChatView extends ItemView {
     // 抽成闭包函数：词表命中的快路径与「模型自主切换标记」（0.7.52）共用同一引擎。
     const runNativeChannel = async (): Promise<string | null> => {
       try {
-        if (input.localSkill && input.localSkillContext) ledger.addRequest({ noteContext: input.noteContext })
+        if (input.localSkill && input.localSkillContext) {
+          ledger.addRequest({ noteContext: input.noteContext })
+          seenByAi.addRequest({ noteContext: input.noteContext })
+          noteSeen(seenByAi.deliveredPaths())
+        }
         if (recoverableNative) journal ??= createJournal()
         if (journal && resumingNative) {
           for (const snapshot of journal.snapshots) {
             sources.push({ sourceId: 'resumed', filename: snapshot.path.split('/').at(-1) ?? snapshot.path, path: snapshot.path, kind: 'read' })
+            this.readVersions.set(normalizeScenePath(snapshot.path), `${snapshot.mtime}:${snapshot.size}`)
             verifiedWritePaths.add(snapshot.path)
           }
           for (const [path, read] of Object.entries(journal.reads)) {
             ledger.addRange(path, 0, read.nextOffset ?? read.truncatedAt ?? read.totalChars, read.totalChars, read.truncatedAt !== undefined)
           }
+          // AI 手里有哪几段单独记：压缩过的只算压缩以后又读到的；先读了后半段、前半段还没读的也留着。
+          for (const [path, ranges] of Object.entries(seenRanges(journal))) {
+            const read = journal.reads[path]
+            for (const [start, end] of ranges) seenByAi.addRange(path, start, end - start, read?.totalChars ?? Infinity, read?.truncatedAt !== undefined)
+          }
+          noteSeen(seenByAi.deliveredPaths())
         }
         const nativeLimit = recoverableNative ? 120 : maxRounds
         let previousResponseId = input.resumeQuestion?.responseId ?? ''
@@ -9047,6 +9879,11 @@ class ChatView extends ItemView {
             if (compact && Object.keys(journal.summaries).length > 0) {
               seenVaultReadCallSignatures.clear()
               toolResults = []
+              // 前面的原文 AI 已经看不到了：要整篇改写得重新读。
+              seenByAi = new ReadLedger()
+              seenVersion.clear()
+              this.readVersions.clear()
+              journal.seen = {}
               // Research notes + source locations are enough to plan the next read. Original files remain locally available.
               nextBody = { question: journal.question, round: 0, batchMode, sessionId: this.sessionId, vaultAccess: true }
             }
@@ -9304,8 +10141,11 @@ class ChatView extends ItemView {
               if (!planPayload) {
                 throw new Error('native: invalid organize plan')
               }
+              // 只新建笔记的会直接存好，别再说“点确认后才执行”。
+              const savesItself = this.plugin.autoSaveCached() && !this.refusesSaving(input.question, input.resumeQuestion?.goal) &&
+                this.plugin.vaultAgent.isNewNotesOnly(planPayload)
               return [
-                '已按核实的结构生成待确认方案，点确认后插件才会执行：',
+                ...(savesItself ? [] : ['已按核实的结构生成待确认方案，点确认后插件才会执行：']),
                 '<<<VAULT_ORGANIZE_PLAN>>>',
                 JSON.stringify(planPayload),
                 '<<<VAULT_ORGANIZE_PLAN_END>>>',
@@ -9383,6 +10223,8 @@ class ChatView extends ItemView {
             }
             const executed = await this.plugin.vaultAgent.executeCalls(freshCalls, undefined, this.vaultAccess)
             ledger.absorb(executed.results)
+            seenByAi.absorb(executed.results)
+            noteSeen(seenByAi.deliveredPaths())
             noProgressSteps = executed.results.some(item => item.ok) ? 0 : noProgressSteps + 1
             if (journal && noProgressSteps >= 3) throw new Error('连续三步未能读取新资料，已保留进度。请核对资料路径或说明需要调整的范围')
             executed.results.push(...duplicateResults, ...limitedCalls.deferredResults)
@@ -9449,12 +10291,14 @@ class ChatView extends ItemView {
                 const result = executed.results.find(item => item.callId === call.id)
                 if (call.name === 'read_note' && result?.ok && typeof call.arguments.path === 'string') {
                   const path = call.arguments.path.replace(/\\/g, '/')
-                  const stat = this.plugin.vaultFileStat(path)
+                  // 记读的那一刻是哪一版，不是读完这一批以后的：读后面那篇的工夫它可能又改了。
+                  const stat = this.readStats.get(call.id) ?? this.plugin.vaultFileStat(path)
                   if (stat) {
                     const old = journal.snapshots.find(item => item.path === path)
                     if (old && (old.mtime !== stat.mtime || old.size !== stat.size)) {
                       delete journal.reads[path]
                       delete journal.summaries[path]
+                      delete seenRanges(journal)[path]
                     }
                     journal.snapshots = journal.snapshots.filter(item => item.path !== path)
                     journal.snapshots.push(stat)
@@ -9503,6 +10347,7 @@ class ChatView extends ItemView {
             const planProbe = extractVaultOrganizePlan(text)
             const needsPlan =
               !planProbe.plan &&
+              !deliversDraft(text) &&
               stalledRetries < 2 &&
               (
                 // ask_user 只用于正在执行的文件任务。用户刚回答关键问题后，
@@ -9529,7 +10374,7 @@ class ChatView extends ItemView {
             }
             return text
           }
-          throw new Error('native: empty step')
+          throw new Error(EMPTY_NATIVE_STEP_MESSAGE)
         }
         // 本地 Skill 经常需要先分页读取入口、manifest、规范和脚本。若最后一次
         // 工具结果刚好占满第 12 步，旧逻辑会直接报 `native: no final text`，尽管
@@ -9632,7 +10477,7 @@ class ChatView extends ItemView {
                       : pendingRetryReason === 'deferred_answer'
                         ? batchMode && this.pendingVaultTask?.stage === 'source_read'
                           ? '已读取来源，要求继续批读或生成综合方案'
-                          : '拒绝「稍后处理」，要求当场完成'
+                          : this.retryReminder ? '接着改刚才那份，让 AI 就在这里改' : '拒绝「稍后处理」，要求当场完成'
                         : pendingRetryReason === 'stalled_write_flow'
                           ? '改档案必须先读原文，已退回重做'
                           : pendingRetryReason === 'scene_unread'
@@ -9644,6 +10489,12 @@ class ChatView extends ItemView {
         } else {
           this.activityCurrent(`${batchMode ? '批量任务 ' : ''}第 ${round + 1}/${maxRounds} 轮 · ${continuationActivity}`)
         }
+      }
+      // 只有走对话接口的这一轮才把这些结果发出去；文件引擎的纠正轮只回失败原因，不带正文。
+      if (pendingNativeText === null && !(journal && nativeState.receipt)) {
+        seenByAi.absorb(toolResults)
+        seenByAi.addRequest({ noteContext: input.noteContext, authorizedContent: input.authorizedContent })
+        noteSeen(seenByAi.deliveredPaths())
       }
       const vaultAgentRequest = {
         enabled: true as const,
@@ -9724,7 +10575,9 @@ class ChatView extends ItemView {
           toolOutputs: nativeState.receipt.calls.map(call => ({ callId: String(call.callId), output: JSON.stringify({
             ok: false, error: pendingRetryReason ?? '需要先核验目标原文后重新提交方案',
             detail: toolResults.filter(result => !result.ok).slice(-2).map(result => result.output),
-          }) })), retryHint: 'stalled' }
+          }) })), ...(needsReading ? {} : { retryHint: 'stalled' }) }
+        // 催“直接交方案”时网站会收起读取工具；让它接着读，就不能这样催。
+        needsReading = false
         journal.pending = undefined
         journal.round += 1
         await saveVaultRun(this.app, journal)
@@ -9796,6 +10649,7 @@ class ChatView extends ItemView {
         continue
       }
       emptyStreak = 0
+      this.retryReminder = ''
 
       // v0.7.35+：首轮不挂云端写工具（换回 Luna 完整推理）。Luna 判断本轮是
       // 任务/CRM 云端写入时单独输出标记，插件补一轮挂上工具执行——判断轮全
@@ -9896,9 +10750,20 @@ class ChatView extends ItemView {
       // 0.7.52：模型自主切换文件操作引擎——词表判不准的最终解。round 0 的 auto
       // 判断轮（全推理）认定本句要动文件时输出标记，插件立即转入原生引擎；
       // 引擎失败则回到散文协议并强制工具纠正，绝不接受口头承诺。
+      // 接着改刚存好的稿子，AI 一个字没答就要转去文件通道（那边看不到前面聊了什么，只会反问“把原文贴过来”）：
+      // 先让它在聊天里改一次，它还要转就照转。已经给了回答的一律照它的回答来，不催。
+      if (
+        !draftNudged && !editsNamedNote && !mutationAsk && intent === 'auto' && !input.localSkill && round < maxRounds - 2 &&
+        isVaultNativeTurnRequest(lastText) && editsDraftInChat(input.question) && this.justWroteDraft()
+      ) {
+        draftNudged = true
+        this.retryReminder = HAND_IN_REMINDER
+        pendingRetryReason = 'deferred_answer'
+        continue
+      }
       if (
         nativeAvailable &&
-        (round === 0 || editsNamedNote) &&
+        (round === 0 || editsNamedNote || draftNudged) &&
         intent === 'auto' &&
         !nativeChannelFailed &&
         isVaultNativeTurnRequest(lastText)
@@ -9968,10 +10833,17 @@ class ChatView extends ItemView {
         // 如果同一回复也有更严格的 Vault 变更集，则优先走变更集预检，避免双确认卡。
         // 只有没有变更集时，才由兼容确认卡接管（仍只新建、不覆盖）。
         if (
-          input.localSkill?.output === 'create-note' &&
-          extractCreateNoteBlocks(lastText).blocks.length > 0 &&
+          (input.localSkill?.output === 'create-note'
+            ? extractCreateNoteBlocks(lastText, this.readsDraftMarks()).blocks.length > 0
+            : intent === 'organize' && deliversDraft(lastText)) &&
           !plan.plan
         ) {
+          if (this.plugin.autoSaveCached() && !batchMode) {
+            // 稿子交了，这件事就做完了：不然下一句“继续”会把同一份再交一遍、再存一遍。
+            if (this.pendingVaultTask) this.vaultBatchToolResults.delete(this.pendingVaultTask.id)
+            this.pendingVaultTask = null
+            if (journal) { journal.finished = true; journal.pending = undefined; journal.nextBody = undefined; await saveVaultRun(this.app, journal) }
+          }
           return { text: withBatchUnreadDisclosure(lastText), sources, localSkillRunIds }
         }
         if (input.intent === 'answer' && plan.plan) {
@@ -10023,12 +10895,16 @@ class ChatView extends ItemView {
           input.vaultAccess &&
           toolResults.length === 0 &&
           !noReadRequiredCreationPlan &&
+          !deliversDraft(lastText) &&
           (input.intent !== 'auto' || Boolean(plan.plan) || mutationAsk)
         ) {
           if (round >= maxRounds - 1) {
             throw new Error('AI 没有实际调用 Vault 工具，已停止这次任务；请重试')
           }
           pendingRetryReason = 'missing_tool_use'
+          // 没读就要整篇改：打回时得让它能读，不然只会一直交不上来。
+          needsReading = this.plugin.autoSaveCached() && (plan.plan?.operations ?? []).some((operation) =>
+            operation.type === 'replace_note' && !seenByAi.isFullyRead(operation.path))
           continue
         }
         const writeOperations = (plan.plan?.operations ?? []).filter(
@@ -10063,6 +10939,41 @@ class ChatView extends ItemView {
             this.activityStep(`🔎 核对目标档案原文：${operation.path.split('/').at(-1)}`)
           }
           pendingRetryReason = undefined
+          // 只列过目录、没读过就要整篇改：这次打回也得让它能读。
+          needsReading = this.plugin.autoSaveCached() && unverifiedWriteOperations.some((operation) =>
+            operation.type === 'replace_note' && !seenByAi.isFullyRead(operation.path))
+          continue
+        }
+        const rewritten = this.plugin.autoSaveCached()
+          ? writeOperations.find((operation) => operation.type === 'replace_note' &&
+              seenVersion.has(normalizeScenePath(operation.path)) && seenVersion.get(normalizeScenePath(operation.path)) !== versionOf(normalizeScenePath(operation.path)))
+          : undefined
+        // 写好的那一版照样给他看，只是对不上现在的原文，卡片上不给确认。
+        const staleWrite = rewritten ? normalizeScenePath(rewritten.path) : undefined
+        if (staleWrite) {
+          const { cleanText } = plan
+          lastText = lastText.replace(cleanText, '').trim()
+          lastText = `《${sceneFileTitle(staleWrite)}》在 AI 读的时候又改过，这次没有动它。再发一次，就按最新的内容来改；下面是刚写好的这一版，可以先看。\n${lastText}`
+          this.activityStep('⚠️ 原文在中途又改过，没有动它', null)
+        }
+        // 整篇改写前必须真的读完整篇：只看过开头就整篇写回去，后面的内容会被丢掉。
+        const halfRead = this.plugin.autoSaveCached() && !staleWrite
+          ? writeOperations.find((operation) => operation.type === 'replace_note' &&
+              !seenByAi.isFullyRead(operation.path))
+          : undefined
+        if (halfRead) {
+          if (round >= maxRounds - 1) {
+            throw new Error(`《${sceneFileTitle(halfRead.path)}》太长，AI 没有读完，没有动它。可以说清楚要改哪一段，再发一次。`)
+          }
+          toolResults.push({
+            callId: `preflight-half-read-${round + 1}`,
+            name: 'read_note',
+            ok: false,
+            output: `${halfRead.path} 还没有从头读到尾，不能整篇改写。先用 read_note 按 nextOffset 把剩下的读完；只改几处就改用 update_note，不用整篇重写。`,
+          })
+          this.activityStep(`🔎 先读完再改：${sceneFileTitle(halfRead.path)}`, null)
+          pendingRetryReason = 'invalid_plan'
+          needsReading = true
           continue
         }
         if (plan.plan) {
@@ -10102,10 +11013,13 @@ class ChatView extends ItemView {
             pendingRetryReason = 'invalid_plan'
             continue
           }
-          try {
-            await this.plugin.vaultAgent.preflightPlan(plan.plan, input.localSkillContext, this.vaultAccess)
+          if (!staleWrite) try {
+            const newNotes = this.plugin.autoSaveCached() && this.plugin.vaultAgent.isNewNotesOnly(plan.plan)
+            // 同名不打回：存的时候会另起名字，绝不盖掉原来的。
+            const checked = newNotes ? this.plugin.vaultAgent.withFreeNames(plan.plan) : plan.plan
+            await this.plugin.vaultAgent.preflightPlan(checked, input.localSkillContext, this.vaultAccess)
             this.activityStep(
-              batchGateResult === 'accept_with_unread'
+              newNotes ? '📋 稿子写好了' : batchGateResult === 'accept_with_unread'
                 ? `📋 已按读完的内容生成方案，等待你确认（清单另有 ${vaultBatchUnread(this.pendingVaultTask).count} 项未读，已在结果里注明）`
                 : '📋 已生成整理方案，等待你确认',
               null,
@@ -10177,9 +11091,9 @@ class ChatView extends ItemView {
             : isOnlyFileErrand(lastText) ? 2
             : endsWithFileErrand(lastText) || isPromisedListOnly(lastText) ||
               (foundBefore && toolResults.length === 0 && asksUserForContent(lastText)) ||
-              (searchFirst() && !deliversProtocol(lastText) && stopsAtNextStep(lastText)) ? 1 : 0
+              (searchFirst() && !delivered(lastText) && stopsAtNextStep(lastText)) ? 1 : 0
           // 写东西、问自己的事，却一次都没去库里找：让 AI 再判断一次，只问一次。
-          const secondLook = searchFirst() && !lookupNudged && !deliversProtocol(lastText) && !mutationAsk && !plan.plan && !taskContinuation &&
+          const secondLook = searchFirst() && !lookupNudged && !delivered(lastText) && !mutationAsk && !plan.plan && !taskContinuation &&
             toolResults.length === 0 && !ledger.deliveredAnything() && round < maxRounds - 2 &&
             worthSecondLook(input.question, lastText)
           if (secondLook) {
@@ -10187,14 +11101,16 @@ class ChatView extends ItemView {
             pendingRetryReason = 'search_first'
             continue
           }
+          // 稿子已经完整交了的，只看标记外面说的话有没有谎报：稿子里的“我先……再给你”不是 AI 在推脱，标记上的“新建笔记”也不是它说自己写过文件。
+          const handedIn = deliversDraft(lastText)
+          const spoken = handedIn ? extractCreateNoteBlocks(lastText, this.readsDraftMarks()).cleanText : lastText
           const flagged =
             // 他说了不看笔记，AI 如实回一句“没有读取你的笔记”，不算说错。
             vaultAutoAnswerRetryReason(
-              searchFirst() && !mutationAsk && deniesNotes(input.question) ? withoutHonestDenial(lastText) : lastText,
+              searchFirst() && !mutationAsk && deniesNotes(input.question) ? withoutHonestDenial(spoken) : spoken,
               toolResults.length > 0,
-            ) ??
-            vaultAnswerRetryReason(input.question, lastText) ??
-            (errandReminders < errandLimit && round < maxRounds - 1 ? 'deferred_answer' as const : undefined)
+            ) ?? (handedIn ? undefined : vaultAnswerRetryReason(input.question, lastText) ??
+            (errandReminders < errandLimit && round < maxRounds - 1 ? 'deferred_answer' as const : undefined))
           if (errandLimit > 0 && flagged === 'deferred_answer') errandReminders += 1
           // AI 老实说“没看到这部分内容”的，催过两次还是这样就照原话给用户看，不再重试到报错。
           // “我先统计一下”这类只许诺不做的、以及改文件的任务都不放松。
@@ -10245,7 +11161,8 @@ class ChatView extends ItemView {
             answer: lastText,
             files: sceneFiles,
             // 中途改过名的：AI 说的还是原来的名字，读没读过按新路径查。
-            knownPaths: new Set([...known, ...sceneFiles.map((file) => normalizeScenePath(file.path))
+            // 刚存的稿子是 AI 自己写的，提到它不算“没读说读了”。
+            knownPaths: new Set([...known, ...this.latestDraftPaths().map(normalizeScenePath), ...sceneFiles.map((file) => normalizeScenePath(file.path))
               .filter((path) => known.has(normalizeScenePath(ledger.currentPath(path))))]),
           })
           const overclaimed = claimed ? undefined : findOverclaimedRead(lastText, ledger.toReceipt().items)
@@ -10255,7 +11172,7 @@ class ChatView extends ItemView {
             namesCurrentNote(input.question) && !refusesCurrentNote(input.question) &&
             resolveCurrentNoteReference(input.question, false) !== 'none'
           // 搜到了、一份都没读全就动笔的，提醒一次先读；只问一件旧事、片段里就有答案的不催。
-          if (searchFirst() && !snippetNudged && !toolBudgetExhausted && !deliversProtocol(lastText) && round < maxRounds - 2 && !deniesNotes(input.question) &&
+          if (searchFirst() && !snippetNudged && !toolBudgetExhausted && !delivered(lastText) && round < maxRounds - 2 && !deniesNotes(input.question) &&
             ledger.usedSearch() && !ledger.deliveredAnything() && draftedFromSnippets(input.question, lastText)) {
             snippetNudged = true
             pendingRetryReason = 'snippets_only'
@@ -10289,7 +11206,10 @@ class ChatView extends ItemView {
               plan.plan.operations[0].type === 'update_note' ||
               plan.plan.operations[0].type === 'create_note')
             ? plan.plan.operations[0].path
-            : undefined
+            // 一次交好几篇新稿也是交完了：不留着旧任务，免得说「继续」时又从头再写一遍。
+            : this.plugin.autoSaveCached() && this.plugin.vaultAgent.isNewNotesOnly(plan.plan)
+              ? plan.plan.operations.find((operation) => operation.type === 'create_note')?.path
+              : undefined
           if (planTarget) updateTask({ type: 'previewed', targetPath: planTarget })
           if (this.pendingVaultTask?.batch) {
             const now = Date.now()
@@ -10341,7 +11261,7 @@ class ChatView extends ItemView {
           ].join('\n\n')
         }
         if (journal) { journal.finished = true; journal.pending = undefined; journal.nextBody = undefined; await saveVaultRun(this.app, journal) }
-        return { text: withBatchUnreadDisclosure(lastText), sources, localSkillRunIds }
+        return { text: withBatchUnreadDisclosure(lastText), sources, localSkillRunIds, ...(staleWrite ? { staleWrite } : {}) }
       }
       if (round >= maxRounds - 1) {
         if (batchMode && this.pendingVaultTask?.batch) {
@@ -10738,12 +11658,15 @@ class ChatView extends ItemView {
     const body = row.createDiv({ cls: 'ai-linzi-msg-body' })
     const reader = res.body.getReader()
     const decoder = new TextDecoder()
+    let received = ''
     let full = ''
     try {
       for (;;) {
         const { done, value } = await reader.read()
         if (done) break
-        full += decoder.decode(value, { stream: true })
+        received += decoder.decode(value, { stream: true })
+        // 新稿的正文照常一行行出来，只把头尾的标记藏起来。
+        full = this.plugin.autoSaveCached() ? withoutDraftMarkers(received) : received
         const patchAt = full.indexOf('<AI_LINZI_NOTE_PATCH>')
         const imageRequestAt = full.indexOf('<<<AI_LINZI_IMAGE_REQUEST>>>')
         const vaultProtocolAt = !vaultAgent ? -1
@@ -10767,7 +11690,7 @@ class ChatView extends ItemView {
         )
         this.listEl.scrollTop = this.listEl.scrollHeight
       }
-      full += decoder.decode()
+      full = received + decoder.decode()
     } finally {
       row.remove() // 定稿气泡由 renderMessages 统一渲染(markdown)
     }
@@ -10975,6 +11898,24 @@ class ChatView extends ItemView {
     createOnlyBtn.onclick = () => execute(false)
   }
 
+  /** 只新建笔记的卡片写真实的名字：还没建的写将要用的（重名的会加序号），建好的写建成了什么。 */
+  private withRealNames(plan: VaultOrganizePlan, message: WireMessage): VaultOrganizePlan {
+    const created = message.vaultActionId ? this.plugin.getVaultActionRecord(message.vaultActionId)?.createdNotes ?? message.createdNotes : undefined
+    const notes = plan.operations.flatMap((operation, index) => operation.type === 'create_note' ? [index] : [])
+    if (message.vaultActionId && created?.length !== notes.length) return plan
+    const built = message.vaultExecuteError?.kept ?? {}
+    const left = notes.filter((index) => !built[index])
+    let names: string[]
+    try {
+      names = created ?? this.plugin.vaultAgent.withFreeNames({ ...plan, operations: left.map((index) => plan.operations[index]) })
+        .operations.flatMap((operation) => operation.type === 'create_note' ? [operation.path] : [])
+    } catch {
+      return plan
+    }
+    const real = new Map((created ? notes : left).map((index, at) => [index, names[at]]))
+    return { ...plan, operations: plan.operations.map((operation, index) => operation.type === 'create_note' ? { ...operation, path: real.get(index) ?? built[index] ?? operation.path } : operation) }
+  }
+
   /** Vault 方案：完整预览卡 → 用户确认 → 本机执行；回收站动作额外复核，永久删除禁止。 */
   private renderVaultPlanOffer(
     row: HTMLElement,
@@ -10982,11 +11923,28 @@ class ChatView extends ItemView {
     message: WireMessage,
     superseded = false,
   ): void {
-    plan = resolveVaultPlanPaths(plan, {
+    // 改存过的稿子那张卡，路径是插件自己填的真实位置。
+    plan = message.draftRevision ? { ...plan, exact: true } : resolveVaultPlanPaths(plan, {
       outputRoot: this.plugin.settings.outputFolder,
       rawRoot: this.plugin.settings.cockpitSourcesFolder,
       wikiRoot: this.plugin.settings.cockpitKnowledgeFolder,
     })
+    // 只新建笔记的，同一份原样交了两遍只建一份。
+    if (this.plugin.autoSaveCached() && this.plugin.vaultAgent.isNewNotesOnly(plan)) {
+      plan = this.withRealNames({ ...plan, operations: [...plan.operations.filter((operation) => operation.type !== 'create_note'), ...newNotes(plan)] }, message)
+    }
+    const changed = this.plugin.autoSaveCached() && message.vaultActionId
+      ? this.plugin.getVaultActionRecord(message.vaultActionId)
+      : undefined
+    // 客户档案改完后面还有同步客户库、建跟进任务这几步，卡片要留着。
+    if (changed && onlyChangedNotes(changed) && !message.customerCrmSyncPath && !message.customerCrmSynced) {
+      this.renderWriteUndo(row, changed, true, message.draftRevision ? async () => {
+        if (this.plugin.busyCards.has(message.id)) return
+        this.plugin.busyCards.add(message.id)
+        await this.saveRevisionAsNew(message, plan).finally(() => this.plugin.busyCards.delete(message.id))
+      } : undefined)
+      return
+    }
     const card = row.createDiv({ cls: 'ai-linzi-create-note-card ai-linzi-vault-plan-card' })
     const trashOperations = plan.operations.filter(
       (operation): operation is Extract<(typeof plan.operations)[number], { type: 'trash_note' }> =>
@@ -11007,19 +11965,30 @@ class ChatView extends ItemView {
         operation.type === 'update_note',
     )
     const noteWritePlan = noteWriteOperations.length > 0
+    // 改已有的笔记：先给用户看到底动了哪几处，按文件现在的内容比出来。
+    const showsChanges = this.plugin.autoSaveCached() && !message.vaultActionId &&
+      noteWriteOperations.some((operation) => operation.type !== 'create_note')
     const artifactOperation = onlyOperation?.type === 'create_artifact'
       ? onlyOperation
       : null
     card.createDiv({
-      text: `${trashOnlyPlan ? '🗑️' : noteWritePlan ? '📝' : artifactOperation ? '📦' : '🗂️'} 待确认：${plan.title}`,
+      text: showsChanges || changed || (this.plugin.autoSaveCached() && message.vaultActionId)
+        ? plan.title
+        : `${trashOnlyPlan ? '🗑️' : noteWritePlan ? '📝' : artifactOperation ? '📦' : '🗂️'} 待确认：${plan.title}`,
       cls: 'ai-linzi-create-note-title',
     })
     if (plan.summary) {
       card.createDiv({ text: plan.summary, cls: 'ai-linzi-create-note-preview' })
     }
+    const changesBox = showsChanges ? card.createDiv({ cls: 'ai-linzi-changes' }) : undefined
+    const listed = showsChanges
+      ? plan.operations.filter((operation) =>
+          operation.type !== 'append_note' && operation.type !== 'replace_note' && operation.type !== 'update_note')
+      : plan.operations
     const operations = card.createEl('ol', { cls: 'ai-linzi-vault-plan-operations' })
-    for (const operation of plan.operations) {
-      const item = operations.createEl('li')
+    if (listed.length === 0) operations.remove()
+    const showOperation = (list: HTMLElement, operation: VaultOrganizePlan['operations'][number]) => {
+      const item = list.createEl('li')
       item.createDiv({
         text: operation.type === 'create_artifact'
           ? `生成 ${artifactFormatLabel(operation.format)}：${resolveArtifactPath(operation.path, this.plugin.settings.outputFolder)}`
@@ -11096,6 +12065,7 @@ class ChatView extends ItemView {
         }
       }
     }
+    for (const operation of listed) showOperation(operations, operation)
     for (const note of plan.notes) {
       card.createDiv({ text: `注意：${note}`, cls: 'ai-linzi-vault-plan-note' })
     }
@@ -11106,8 +12076,19 @@ class ChatView extends ItemView {
     const record = message.vaultActionId
       ? this.plugin.getVaultActionRecord(message.vaultActionId)
       : undefined
+    if (message.vaultActionId && !record && this.plugin.autoSaveCached()) {
+      // 记录只留最近的几十次；记录清掉了，也绝不能变回一张还没执行的卡片。
+      card.createDiv({ text: '这份方案已经执行过了。', cls: 'ai-linzi-create-note-done' })
+      return
+    }
     if (record?.undoneAt) {
       card.createDiv({ text: '↩️ 本次移动/重命名已经撤销。', cls: 'ai-linzi-create-note-done' })
+      this.renderWriteUndo(card, record)
+      return
+    }
+    if (record?.pending && !record.writesUndoneAt) {
+      // 还在写、或写到一半断了：只说这一件，不说已经做好。
+      this.renderWriteUndo(card, record)
       return
     }
     if (message.vaultExecuteError && !record) {
@@ -11129,7 +12110,8 @@ class ChatView extends ItemView {
     if (record) {
       const trashedCount = record.trashedNotes?.length ?? 0
       const createdNoteCount = record.createdNotes?.length ?? 0
-      const updatedNoteCount = record.updatedNotes?.length ?? 0
+      // 改的那几篇已经撤回的，由下面那行说。
+      const updatedNoteCount = record.writesUndoneAt ? 0 : record.updatedNotes?.length ?? 0
       const writtenNoteCount = createdNoteCount + updatedNoteCount
       const createdArtifact = record.createdArtifacts?.[0]
       actions.createSpan({
@@ -11148,6 +12130,7 @@ class ChatView extends ItemView {
           : `✅ 已执行：移动/重命名 ${record.moves.length} 项，新建文件夹 ${record.createdFolders.length} 个`,
         cls: 'ai-linzi-create-note-done',
       })
+      this.renderWriteUndo(card, record)
       if (record.moves.length > 0) {
         const undoBtn = actions.createEl('button', { text: '撤销本次移动/重命名' })
         undoBtn.onclick = () => {
@@ -11254,28 +12237,94 @@ class ChatView extends ItemView {
       return
     }
 
-    const executeBtn = actions.createEl('button', {
-      text: trashOnlyPlan
-        ? trashOperations.length > 1
-          ? `移入回收站（${trashOperations.length} 项）`
-          : '移入回收站'
-        : noteWritePlan
-          ? noteWriteOperations.length === 1 && noteWriteOperations[0].type === 'create_note'
-            ? '确认新建笔记'
+    const executeLabel = trashOnlyPlan
+      ? trashOperations.length > 1
+        ? `移入回收站（${trashOperations.length} 项）`
+        : '移入回收站'
+      : noteWritePlan
+        ? noteWriteOperations.length === 1 && noteWriteOperations[0].type === 'create_note'
+          ? '确认新建笔记'
+          : showsChanges
+            ? noteWriteOperations.length > 1 ? `确认修改（${noteWriteOperations.length} 篇）` : '确认修改'
             : `确认写入 ${noteWriteOperations.length} 篇`
-          : artifactOperation
-            ? `确认生成 ${artifactFormatLabel(artifactOperation.format)}`
-          : `确认执行 ${plan.operations.length} 项`,
-      cls: 'mod-cta',
-    })
+        : artifactOperation
+          ? `确认生成 ${artifactFormatLabel(artifactOperation.format)}`
+          : `确认执行 ${plan.operations.length} 项`
+    const executeBtn = actions.createEl('button', { text: executeLabel, cls: 'mod-cta' })
+    // 改得多的先收着几处：没全展开之前，这个按钮是“先看完”，不是“确认”。
+    const hidden: HiddenChanges = {
+      waiting: new Map(),
+      changed: () => {
+        const count = [...hidden.waiting.values()].reduce((sum, one) => sum + one.count, 0)
+        executeBtn.setText(count > 0 ? `先看完剩下的 ${count} 处` : executeLabel)
+      },
+    }
+    let shown: ReadonlyMap<string, string> | undefined
+    const removed = changesBox ? this.plugin.vaultAgent.planDeniedPath(plan, this.vaultAccess) : undefined
+    if (changesBox && removed) {
+      // 点了 × 的那篇，连比对也不再读。
+      executeBtn.disabled = true
+      changesBox.setText(`《${sceneFileTitle(removed)}》你点过 ×，这个对话里不再读它、也不改它。`)
+    } else if (changesBox) {
+      executeBtn.disabled = true
+      changesBox.setText('正在比对…')
+      // 方案出来以后，要改的那篇又改过、改了名、换成了别的文件：拿现在的内容比就比错了，也写不进去。
+      const moved = (message.vaultWriteSnapshots ?? []).find((one) => {
+        const now = this.plugin.vaultFileStat(one.path)
+        return !now || now.mtime !== one.mtime || now.size !== one.size
+      })
+      const checked = moved
+        ? Promise.reject(new Error(`《${sceneFileTitle(moved.path)}》后来又改过、改了名或移走了，这份方案对不上它现在的样子。要改就再说一次`))
+        : this.plugin.vaultAgent.previewWrites(plan, this.vaultAccess)
+      void checked.then((previews) => {
+        changesBox.empty()
+        const changed = previews.filter((one) => renderNoteChanges(changesBox, one.path, one.before, one.after, this.twinFolder(one.path), hidden))
+        hidden.changed()
+        shown = new Map(previews.map((one) => [one.path, one.before]))
+        // 什么都没变就没有可确认的；带着移动、新建的照样能点。
+        if (changed.length === 0 && listed.length === 0) executeBtn.remove()
+        else executeBtn.disabled = false
+      }, (error: unknown) => {
+        // 没给他看过改了什么，就不能让他点确认。
+        changesBox.setText(`现在没法改：${error instanceof Error ? error.message : String(error)}。`)
+        executeBtn.remove()
+        // AI 写好的内容照样看得到、拿得走。
+        const kept = changesBox.createEl('ol', { cls: 'ai-linzi-vault-plan-operations' })
+        for (const operation of plan.operations.filter((one) => !listed.includes(one))) showOperation(kept, operation)
+        if (moved) return
+        const again = actions.createEl('button', { text: '再比对一次' })
+        again.onclick = () => this.renderMessages()
+      })
+      if (message.draftRevision) {
+        const copyBtn = actions.createEl('button', { text: '另存一份，原来的不动' })
+        copyBtn.onclick = () => {
+          if (this.plugin.busyCards.has(message.id)) return
+          this.plugin.busyCards.add(message.id)
+          copyBtn.disabled = true
+          executeBtn.disabled = true
+          void this.saveRevisionAsNew(message, plan).finally(() => this.plugin.busyCards.delete(message.id))
+        }
+      }
+    }
     executeBtn.onclick = () => {
+      if (hidden.waiting.size > 0) {
+        for (const one of [...hidden.waiting.values()]) one.show()
+        return
+      }
       // 卡片出来以后又点了 ×：不能再用旧卡去动那份文件。
       const denied = this.plugin.vaultAgent.planDeniedPath(plan, this.vaultAccess)
       if (denied) {
         new Notice(`《${sceneFileTitle(denied)}》你点过 ×，AI 现在不能动它。要继续，请先把这份文件重新打开。`, 8000)
         return
       }
+      if (this.plugin.busyCards.has(message.id)) return
+      this.plugin.busyCards.add(message.id)
       executeBtn.disabled = true
+      const onlyNew = this.plugin.autoSaveCached() && this.plugin.vaultAgent.isNewNotesOnly(plan)
+      // 上次建好、没退回去的，现在还在才算数；移走、删掉的重新建。
+      const built: Record<number, string> = onlyNew ? Object.fromEntries(Object.entries(message.vaultExecuteError?.kept ?? {})
+        .filter(([, path]) => this.app.vault.getAbstractFileByPath(path) instanceof TFile)) : {}
+      let tried: { left: number[]; plan: VaultOrganizePlan } | undefined
       void (async () => {
         try {
           // 上方卡片已经逐项展示完整内容、精确路径与不覆盖边界；用户点击卡片内
@@ -11300,8 +12349,21 @@ class ChatView extends ItemView {
             executeBtn.disabled = false
             return
           }
-          const applied = await this.plugin.applyVaultPlan(plan, message.vaultWriteSnapshots)
+          // 只新建的，名字被占了就另起，不再报“已存在”。
+          const left = plan.operations.map((_, index) => index).filter((index) => !built[index])
+          const ready = onlyNew
+            ? this.plugin.vaultAgent.withFreeNames({ ...plan, operations: left.map((index) => plan.operations[index]) })
+            : plan
+          tried = { left, plan: ready }
+          const applied = await this.applyFromCard(message, ready, message.vaultWriteSnapshots, shown)
+          if (Object.keys(built).length > 0) {
+            // 按方案里的先后排，卡片上列的名字才对得上。
+            const fresh = [...(applied.createdNotes ?? [])]
+            applied.createdNotes = plan.operations.flatMap((operation, index) => operation.type === 'create_note' ? [built[index] ?? fresh.shift() ?? operation.path] : [])
+          }
+          if (message.draftRevision) await this.rememberRevisedDraft(applied)
           message.vaultActionId = applied.id
+          if (onlyNew) message.createdNotes = applied.createdNotes
           message.vaultExecuteError = undefined
           const weeklyArtifact = applied.createdArtifacts?.find((path) => /\.html$/iu.test(path))
           const weeklySkillMessage = message.localSkillPath
@@ -11354,7 +12416,11 @@ class ChatView extends ItemView {
             const profile = await readLocalCustomerProfile(this.app, writtenPath)
             if (profile) message.customerCrmSyncPath = writtenPath
           }
-          await this.persistNow()
+          await this.persistNow().catch((error: unknown) => {
+            // 文件已经建好、改好，不能因为聊天记录没写进硬盘就说没成：再点一次会多出一份。
+            if (!applied.backedUp && !this.plugin.autoSaveCached()) throw error
+            console.warn('[ai-linzi] conversation not saved after note change:', error)
+          })
           this.renderMessages()
           new Notice(
             (applied.trashedNotes?.length ?? 0) > 0
@@ -11378,7 +12444,12 @@ class ChatView extends ItemView {
           // 失败必须让模型知道：写进本机消息卡片，并挂到跨轮任务上，
           // 下一轮开场作为合成工具结果交回（见 runVaultAgentLoop 开头）。
           const now = Date.now()
-          message.vaultExecuteError = { message: failureMessage, at: now }
+          const kept = { ...built }
+          for (const [at, operation] of (onlyNew ? tried?.plan.operations ?? [] : []).entries()) {
+            if (operation.type === 'create_note' && await this.onDisk(operation.path, draftHash(`${operation.content.trim()}\n`))) kept[tried?.left[at] ?? at] = operation.path
+          }
+          const someLeft = plan.operations.some((operation, index) => operation.type === 'create_note' && !kept[index])
+          message.vaultExecuteError = { message: failureMessage, at: now, ...(someLeft && Object.keys(kept).length > 0 ? { kept } : {}) }
           const lastExecuteError = { planTitle: plan.title, message: failureMessage, at: now }
           this.pendingVaultTask = this.pendingVaultTask
             ? { ...this.pendingVaultTask, intent: 'organize', lastExecuteError, updatedAt: now }
@@ -11393,12 +12464,97 @@ class ChatView extends ItemView {
                 createdAt: now,
                 updatedAt: now,
               }
-          await this.persistNow()
+          await this.persistNow().catch((problem: unknown) => console.warn('[ai-linzi] card state not saved:', problem))
           this.renderMessages()
           new Notice(`执行失败：${failureMessage}`, 9000)
+        } finally {
+          this.plugin.busyCards.delete(message.id)
         }
       })()
     }
+  }
+
+  private renderWriteUndo(parent: HTMLElement, record: VaultActionRecord, alone = false, saveUndone?: () => Promise<void>): void {
+    renderUndoLine(parent, record, {
+      undo: async (id) => {
+        await this.showUndone(await this.plugin.undoVaultWrites(id))
+      },
+      keepOriginal: (id, path) => this.plugin.keepOriginalCopy(id, path),
+      open: (path) => void this.app.workspace.openLinkText(path, '', 'tab'),
+      running: (id) => this.plugin.runningActions.has(id),
+      saveUndone: saveUndone ?? (async (id) => {
+        const paths = await this.plugin.keepUndoneCopies(id)
+        new Notice(`已另存为「${paths.join('」「')}」`, 6000)
+        void this.app.workspace.openLinkText(paths[0], '', 'tab')
+      }),
+    }, alone)
+  }
+
+  /** 库里还有同名的笔记时，说清楚是哪个文件夹里的那篇；没有同名的不用说。 */
+  private twinFolder(path: string): string {
+    const name = path.split('/').at(-1)
+    if (this.app.vault.getMarkdownFiles().filter((file) => file.name === name).length < 2) return ''
+    return path.split('/').slice(0, -1).join('/') || '最外层'
+  }
+
+  /** 撤回以后（卡片上点的、命令里点的都一样）：存稿记着的样子跟着退回去，免得把撤回当成用户自己改的。 */
+  async showUndone(record: VaultActionRecord): Promise<void> {
+    if (record.writesUndoneAt) {
+      const restored = (await this.plugin.writtenNotes(record.id).catch(() => [])).filter((note) => note.undone)
+      if (stepBackDrafts(this.messages, record.id, restored)) {
+        await this.persistNow().catch((error: unknown) => console.warn('[ai-linzi] draft record not saved:', error))
+      }
+    }
+    this.renderMessages()
+  }
+
+  /** 动手之前先把这次的编号记到卡片上：改到一半断电，重开后这张卡还找得到撤回。 */
+  private async applyFromCard(
+    message: WireMessage, plan: VaultOrganizePlan, snapshots: VaultWriteSnapshot[] | undefined, shown: ReadonlyMap<string, string> | undefined,
+  ): Promise<VaultActionRecord> {
+    const sessionId = this.sessionId
+    const mark = (id: string | undefined) => this.patchMessage(sessionId, message.id, (one) => { one.vaultActionId = id })
+    try {
+      return await this.plugin.applyVaultPlan(plan, snapshots, shown, mark)
+    } catch (error) {
+      if (message.vaultActionId) {
+        // 没改成、也退干净了，卡片恢复成还没执行的样子；有退不回去的，留着让他撤回。
+        const left = this.plugin.getVaultActionRecord(message.vaultActionId) ? message.vaultActionId : undefined
+        message.vaultActionId = left
+        await mark(left).catch((problem: unknown) => console.warn('[ai-linzi] card state not saved:', problem))
+      }
+      throw error
+    }
+  }
+
+  /** 存过的稿子改完后，记下改成了什么样。按我们写进去的内容记，不看文件：刚写完那一下他又补了字的，仍算他改过。 */
+  private async rememberRevisedDraft(record: VaultActionRecord): Promise<void> {
+    const [wrote] = await this.plugin.writtenNotes(record.id).catch(() => [])
+    const drafts = wrote ? this.messages.flatMap((message) => message.savedDrafts ?? []).filter((draft) => draft.path === wrote.path) : []
+    if (drafts.length === 0) return
+    for (const draft of drafts) {
+      draft.hash = wrote.after
+      draft.revisedBy = [...(draft.revisedBy ?? []), record.id]
+    }
+    // 笔记已经改好了，这一笔没写进硬盘不能当成没改成。
+    await this.persistNow().catch((error: unknown) => console.warn('[ai-linzi] draft record not saved:', error))
+  }
+
+  /** 改稿不想动原来那份：用同样的类型另存成新的一篇。 */
+  private async saveRevisionAsNew(message: WireMessage, plan: VaultOrganizePlan): Promise<void> {
+    const operation = plan.operations[0]
+    if (operation?.type !== 'replace_note') return
+    const from = message.draftFrom
+    const title = from?.title ?? sceneFileTitle(operation.path)
+    const output = composeOutput(this.plugin, { skill: '主对话', platform: draftKind(from?.kind ?? '').platform, title, body: operation.content })
+    const folder = operation.path.split('/').slice(0, -1).join('/')
+    // 原样存的那种，最前面的属性是稿子的一部分：带上改稿那一刻的，不看文件现在变成了什么样。
+    const asIs = from?.properties !== undefined
+    const content = asIs ? `${from.properties}${operation.content.trim()}\n` : output.content
+    await this.saveNewDrafts(message.id, {
+      title: '另存一份', summary: '', notes: [], exact: true,
+      operations: [{ type: 'create_note', path: `${folder ? `${folder}/` : ''}${output.base}.md`, content }],
+    }, [{ title, ...(from?.kind ? { kind: from.kind } : {}), ...(asIs ? { asIs: true as const } : {}) }], false, [], '再点一次刚才那个按钮可以重试')
   }
 
   /** 咨询闭环第 4 步真实写入后，直接给出最后一步入口，不再让用户猜“继续”怎么说。 */
@@ -11896,6 +13052,7 @@ class ChatView extends ItemView {
     }
     let latestFolderOfferIndex = -1
     const latestPendingPptOfferByPath = new Map<string, string>()
+    const draftMarks = this.readsDraftMarks()
     for (let index = 0; index < this.messages.length; index++) {
       const candidate = this.messages[index]
       if (candidate.role !== 'assistant') continue
@@ -11911,7 +13068,7 @@ class ChatView extends ItemView {
       }
       const candidateSkill = extractPluginSkillSuggestions(candidateVaultPlan.cleanText, '')
       const candidateLocalSkill = extractCreateLocalSkillBlocks(candidateSkill.cleanText)
-      const candidateNote = extractCreateNoteBlocks(candidateLocalSkill.cleanText)
+      const candidateNote = extractCreateNoteBlocks(candidateLocalSkill.cleanText, draftMarks)
       const candidateFolders = extractCreateFolderBlocks(candidateNote.cleanText)
       if (candidateFolders.folders.length > 0) latestFolderOfferIndex = index
     }
@@ -11960,11 +13117,12 @@ class ChatView extends ItemView {
         // 被后续“新建笔记/文件夹”解析器误当成独立写入动作。
         const localSkillCreateResult = extractCreateLocalSkillBlocks(skillResult.cleanText)
         // 对话直接创建笔记(v0.6.34):先剥标记块,确认卡在正文渲染后追加
-        const createResult = extractCreateNoteBlocks(localSkillCreateResult.cleanText)
+        const createResult = extractCreateNoteBlocks(localSkillCreateResult.cleanText, draftMarks)
         const folderResult = extractCreateFolderBlocks(createResult.cleanText)
         const cleanText = folderResult.cleanText
         const patch = parseNotePatch(cleanText)
         void MarkdownRenderer.render(this.app, patch?.displayText ?? cleanText, body, '', this)
+        if (m.savedDrafts?.length) this.renderSavedDrafts(body, m, text, this.wordsForDraft(previousUserText, '', m).join('\n'))
         if (m.readReceipt && !m.readReceipt.hidden) {
           this.renderReadReceipt(row, m.readReceipt)
         }
@@ -11992,7 +13150,10 @@ class ChatView extends ItemView {
             cls: 'ai-linzi-create-note-preview',
           })
         }
-        if (createResult.blocks.length > 0) this.renderCreateNoteOffers(row, createResult.blocks)
+        if (createResult.blocks.length > 0 && !m.savedDrafts?.length) {
+          if (this.plugin.autoSaveCached()) this.renderUnsavedDrafts(body, m, text, this.wordsForDraft(previousUserText, '', m).join('\n'))
+          else this.renderCreateNoteOffers(row, createResult.blocks)
+        }
         if (folderResult.invalidStructurePlan) {
           const invalidCard = row.createDiv({ cls: 'ai-linzi-create-note-card' })
           invalidCard.createDiv({
@@ -12007,7 +13168,8 @@ class ChatView extends ItemView {
         } else if (folderResult.folders.length > 0) {
           this.renderCreateFolderOffer(row, folderResult.folders, undefined, mi === latestFolderOfferIndex)
         }
-        if (vaultPlanResult.plan) {
+        // 存过的是标记里那份、方案是另一份的，方案的确认卡还在。
+        if (vaultPlanResult.plan && (!m.savedDrafts?.length || createResult.blocks.length > 0)) {
           const pendingPpt = vaultPlanResult.plan.operations.length === 1 &&
             vaultPlanResult.plan.operations[0].type === 'create_artifact' &&
             vaultPlanResult.plan.operations[0].format === 'pptx'
@@ -12043,7 +13205,12 @@ class ChatView extends ItemView {
           const bar = hasMessageActions
             ? row.createDiv({ cls: 'ai-linzi-msg-actions' })
             : null
-          if (patch) {
+          const patched = patch && m.vaultActionId ? this.plugin.getVaultActionRecord(m.vaultActionId) : undefined
+          if (patch && m.vaultActionId) {
+            // 还在写、上次写到一半断了、已经撤回的，由下面那行说清楚。
+            if (!patched?.pending && !patched?.writesUndoneAt) bar?.createSpan({ text: '已改好', cls: 'ai-linzi-create-note-done' })
+            if (patched) this.renderWriteUndo(row, patched)
+          } else if (patch) {
             const applyBtn = bar?.createEl('button', {
               text: `✅ 一键应用 ${patch.operations.length} 处修改`,
               cls: 'ai-linzi-apply-patch',
@@ -12354,6 +13521,32 @@ class ChatView extends ItemView {
     }))) return
     if (this.isExcluded(file.path)) {
       new Notice(EXCLUDED_CURRENT_NOTE_MESSAGE, 7000)
+      return
+    }
+    if (this.plugin.autoSaveCached()) {
+      button.disabled = true
+      try {
+        const plan: VaultOrganizePlan = {
+          title: `修改《${file.basename}》`, summary: '', notes: [], exact: true,
+          operations: [{ type: 'update_note', path: file.path, replacements: patch.operations }],
+        }
+        // 先算一遍：已经是改好的样子就不写，也不留一份没用的备份。
+        const [preview] = await this.plugin.vaultAgent.previewWrites(plan)
+        if (preview.before === preview.after) {
+          new Notice(`《${file.basename}》已经是改好的样子，不用再改。`, 6000)
+          return
+        }
+        const applied = await this.applyFromCard(
+          message, plan, this.plugin.captureVaultWriteSnapshots(plan), new Map([[preview.path, preview.before]]),
+        )
+        message.vaultActionId = applied.id
+        await this.persistNow().catch((error: unknown) => console.warn('[ai-linzi] conversation not saved after note change:', error))
+        this.renderMessages()
+      } catch (error) {
+        new Notice(error instanceof Error ? error.message : String(error), 8000)
+      } finally {
+        button.disabled = false
+      }
       return
     }
     const originalLabel = button.textContent ?? '一键应用修改'

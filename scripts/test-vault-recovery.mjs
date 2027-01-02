@@ -38,6 +38,15 @@ work.runVaultWorkTool(x,'save_research_note',{sourcePath:'raw/a.md',summary:'尾
 for(const p of ['output/a.md','output/b.md'])work.runVaultWorkTool(x,'stage_note_draft',{path:p,content:'# 完整草稿'},()=>false)
 assert.throws(()=>work.runVaultWorkTool(x,'propose_staged_notes',{paths:['output/a.md','output/b.md']},()=>false),/尚未完整读取/)
 work.recordWorkRead(x,'raw/b.md',JSON.stringify({offset:0,nextOffset:null,totalChars:20}))
+// 倒着分两段读完也算读完；压缩清空以后只算后来读到的；旧断点没有这一项也认得
+const parts={reads:{},plan:[],summaries:{},drafts:{}}
+work.recordWorkRead(parts,'raw/c.md',JSON.stringify({offset:500,nextOffset:null,totalChars:1000}))
+work.recordWorkRead(parts,'raw/c.md',JSON.stringify({offset:0,nextOffset:500,totalChars:1000}))
+assert.deepEqual(work.seenRanges(parts),{'raw/c.md':[[0,1000]]})
+parts.seen={}; work.recordWorkRead(parts,'raw/c.md',JSON.stringify({offset:500,nextOffset:null,totalChars:1000}))
+assert.deepEqual(work.seenRanges(parts),{'raw/c.md':[[500,1000]]})
+assert.deepEqual(work.seenRanges({reads:{a:{nextOffset:30,totalChars:90}},summaries:{}}),{a:[[0,30]]})
+assert.deepEqual(work.seenRanges({reads:{a:{nextOffset:null,totalChars:90}},summaries:{a:'摘要'}}),{})
 const plan=core.extractVaultOrganizePlan(work.runVaultWorkTool(x,'propose_staged_notes',{paths:['output/a.md','output/b.md']},()=>false).plan)
 assert.equal(plan.invalid,false);assert.equal(plan.plan.operations.length,2)
 assert.throws(()=>work.runVaultWorkTool(x,'stage_note_draft',{path:'output/a.md',content:'bad'},()=>true),/已存在/)

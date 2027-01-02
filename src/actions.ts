@@ -243,7 +243,8 @@ interface OutputSpec {
   recoveryRequestId?: string
 }
 
-export async function writeOutput(plugin: AiLinziPlugin, spec: OutputSpec): Promise<TFile> {
+/** 一份新稿该放哪、叫什么、写成什么样；这里不写文件。 */
+export function composeOutput(plugin: AiLinziPlugin, spec: OutputSpec): { folder: string; base: string; content: string } {
   const app = plugin.app
   const date = isoDate()
   const canonical = canonicalContentFields({
@@ -256,14 +257,7 @@ export async function writeOutput(plugin: AiLinziPlugin, spec: OutputSpec): Prom
   const contentType = canonical?.['内容类型']
   const subfolder = outputSubfolder(contentType, spec.platform, spec.skill)
   const folder = normalizePath(subfolder ? `${rootFolder}/${subfolder}` : rootFolder)
-  await ensureFolder(plugin, folder)
-
   const base = `${today()}_${sanitizeTitle(spec.title) || '未命名'}`
-  let path = normalizePath(`${folder}/${base}.md`)
-  // 只新建不覆盖:重名自动加序号
-  for (let i = 2; app.vault.getAbstractFileByPath(path); i++) {
-    path = normalizePath(`${folder}/${base}_${i}.md`)
-  }
 
   const contentLines = canonical
     ? [
@@ -310,7 +304,19 @@ export async function writeOutput(plugin: AiLinziPlugin, spec: OutputSpec): Prom
     .filter((l): l is string => l !== null)
     .join('\n')
 
-  const file = await app.vault.create(path, fm + spec.body.trim() + '\n')
+  return { folder, base, content: fm + spec.body.trim() + '\n' }
+}
+
+export async function writeOutput(plugin: AiLinziPlugin, spec: OutputSpec): Promise<TFile> {
+  const app = plugin.app
+  const { folder, base, content } = composeOutput(plugin, spec)
+  await ensureFolder(plugin, folder)
+  let path = normalizePath(`${folder}/${base}.md`)
+  // 只新建不覆盖:重名自动加序号
+  for (let i = 2; app.vault.getAbstractFileByPath(path); i++) {
+    path = normalizePath(`${folder}/${base}_${i}.md`)
+  }
+  const file = await app.vault.create(path, content)
   await app.workspace.getLeaf('tab').openFile(file)
   return file
 }

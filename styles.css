@@ -845,6 +845,89 @@
   color: var(--text-accent);
 }
 
+/* 自动存好的稿子、改笔记前的对比、撤回：跟正文走，不再套框。 */
+.ai-linzi-saved-draft + .ai-linzi-saved-draft {
+  margin-top: 16px;
+  padding-top: 16px;
+  border-top: 1px solid var(--background-modifier-border);
+}
+
+.ai-linzi-saved-draft-title {
+  margin-bottom: 4px;
+  font-size: var(--font-ui-medium);
+  font-weight: 600;
+}
+
+.ai-linzi-saved-draft-hint {
+  margin: 8px 0;
+  color: var(--text-warning);
+  font-size: var(--font-ui-smaller);
+  line-height: 1.5;
+}
+
+.ai-linzi-saved-draft-line {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin-top: 8px;
+  color: var(--text-muted);
+  font-size: var(--font-ui-smaller);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.ai-linzi-saved-draft-icon {
+  display: inline-flex;
+  flex: none;
+  height: 1.5em;
+  align-items: center;
+}
+
+.ai-linzi-saved-draft-icon svg {
+  width: 14px;
+  height: 14px;
+}
+
+.ai-linzi-saved-draft-line a {
+  color: inherit;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.ai-linzi-saved-draft-line a:hover {
+  color: var(--text-accent);
+}
+
+/* 不限高度：在小框里滚动看不出下面还有，会没看完就点确认。 */
+.ai-linzi-changes {
+  margin-top: 8px;
+  font-size: var(--font-ui-small);
+}
+
+.ai-linzi-change-head {
+  margin-bottom: 4px;
+  color: var(--text-muted);
+  font-size: var(--font-ui-smaller);
+}
+
+.ai-linzi-change-list + .ai-linzi-change-head {
+  margin-top: 12px;
+}
+
+.ai-linzi-change {
+  padding: 8px 0;
+  border-top: 1px solid var(--background-modifier-border);
+}
+
+.ai-linzi-change .ai-linzi-patch-text + .ai-linzi-patch-text {
+  margin-top: 4px;
+}
+
+.ai-linzi-change-note {
+  color: var(--text-faint);
+  font-size: var(--font-ui-smaller);
+}
+
 .ai-linzi-history-cut {
   display: flex;
   align-items: center;

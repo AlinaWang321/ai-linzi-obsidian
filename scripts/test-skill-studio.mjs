@@ -1103,14 +1103,20 @@ assert.match(mainSource, /scopedLocalSkillInputContext\(text, localSkill\.name\)
 // 数到了，「继续改这篇」会丢掉锁定的稿子，「用刚才的回复覆盖」会写进一句「选题写好了」（2027-01-01）。
 assert.match(mainSource, /private talk\(\): WireMessage\[\] \{\s*return this\.messages\.slice\(this\.historyCutIndex\(\)\)\.filter\(\(message\) => !message\.buttonProgress\)/)
 assert.match(mainSource, /private recentCurrentNotePath\(\)[^]{0,80}?for \(const message of this\.talk\(\)\.slice\(-6\)\.reverse\(\)\)/)
-assert.match(mainSource, /private lastAssistantContentForReplace\(\)[^]{0,80}?for \(const message of this\.talk\(\)\.slice\(0, -1\)\.reverse\(\)\)/)
+assert.match(mainSource, /private lastAssistantContentForReplace\(question: string\)[^]{0,80}?for \(const message of this\.talk\(\)\.slice\(0, -1\)\.reverse\(\)\)/)
 assert.match(mainSource, /private isFirstTurnAfterCut\(\)[^]{0,120}?!this\.talk\(\)\.some/)
 assert.doesNotMatch(mainSource, /this\.messages\.length - (?:[3-9]|\d\d)/, '往前数几条要用 talk()，不能直接数 this.messages')
 assert.match(await (await import('node:fs/promises')).readFile('src/actions.ts', 'utf8'), /const text = opened \? \(await plugin\.app\.vault\.cachedRead\(opened\)\)\.trim\(\) : ''\s*if \(await plugin\.skillNotesEnabled\(\)\)/, '打开那篇的内容在等开关、开弹窗之前就定下')
 assert.match(mainSource, /view\.postSkillStatus\(text, undefined, false, undefined, receipt, true\)/)
-// 对话里带哪一份、锁定哪一份和 0.7.133 一样：2027-01-01 试过四种放宽，Codex 每轮都能找到让“继续改这篇”改错笔记的说法，全部撤回。
-// 要放宽，先把“锁定的是哪一篇”和“这一轮带不带正文”分成两件事存。
-assert.doesNotMatch(mainSource, /refusesNamedFile|pointsBeyondOpenNote|passageInMessage|answersInChat|readForReference/)
+// 锁定哪一篇仍按 0.7.133 的规矩记；「这一轮带不带正文」另外存（ownText），全部由 workTarget 开关管，关着时一处都不生效。
+// 2027-01-01 没分开存就放宽过四条，每次复核都能找到让“继续改这篇”改错笔记的说法，当天撤回。
+assert.doesNotMatch(mainSource, /pointsBeyondOpenNote|passageInMessage|answersInChat|readForReference/)
+assert.match(mainSource, /if \(this\.plugin\.workTargetCached\(\) && matched\.length > 0 && matched\.every\(\(found\) => refusesFile\(question, found, everyFile\)\)\) \{/)
+assert.match(mainSource, /const splitsTarget = aiReadsFiles && Boolean\(localSkill\) && this\.plugin\.workTargetCached\(\)/)
+assert.match(mainSource, /const pasted = splitsTarget \? carriedText\(text\) : undefined\s+const usesOwnText = splitsTarget && /)
+assert.match(mainSource, /const referenced = noteContext && aiReadsFiles && this\.plugin\.workTargetCached\(\)/)
+assert.match(mainSource, /\(this\.plugin\.workTargetCached\(\) \? openedPath \?\? '-' : undefined\)/)
+assert.equal(mainSource.match(/otherNamedFile\(|carriedText\(|referencedTitles\(/g)?.length, 3, '这几个判断只能在上面那几处用')
 assert.match(mainSource, /if \(!file \|\| \(seen\.get\(path\) \?\? file\) !== file\) return true/, '原位置换成了别的文件，已经读到的旧正文也不能发')
 assert.match(mainSource, /input\.resumeQuestion\.kind !== 'web-search' \? \{ answered: true \} : \{\}/, '告诉网站这一轮是在回答追问')
 // × 名单按对话记住：新对话还没说过话就不会存下来，做到一半切走，不能把点过 × 的那篇发出去。点、恢复都要记，漏一处就是旧名单。
@@ -1123,7 +1129,7 @@ assert.doesNotMatch(mainSource, /c\.fn\(this\.plugin, this\.vaultAccess|action\.
 assert.match(mainSource, /localSkillHasPrimaryInput \|\| skillUpdaterTurn\s*\? undefined\s*:\s*await this\.authorizedContentContext/)
 assert.match(
   mainSource,
-  /nativeAvailable &&\s*\(round === 0 \|\| editsNamedNote\)[\s\S]{0,180}isVaultNativeTurnRequest\(lastText\)/,
+  /nativeAvailable &&\s*\(round === 0 \|\| editsNamedNote \|\| draftNudged\)[\s\S]{0,180}isVaultNativeTurnRequest\(lastText\)/,
 )
 assert.match(
   mainSource,
@@ -1202,7 +1208,7 @@ assert.match(
 )
 assert.match(
   runSendTurnSource,
-  /const skillCreatorExtraction = extractCreateLocalSkillBlocks\(answer\)[\s\S]{0,160}const returnedSkillCreatorBlock = skillCreatorExtraction\.blocks\.length > 0[\s\S]{0,2200}skillCreatorResult: skillCreatorTurn \|\| returnedSkillCreatorBlock \|\| undefined/,
+  /const skillCreatorExtraction = extractCreateLocalSkillBlocks\(answer\)[\s\S]{0,160}const returnedSkillCreatorBlock = skillCreatorExtraction\.blocks\.length > 0[\s\S]{0,3400}skillCreatorResult: skillCreatorTurn \|\| returnedSkillCreatorBlock \|\| undefined/,
   '主模型按语义返回的新建协议也必须走完整 Creator 校验，非法包不能出现安装按钮',
 )
 assert.match(
@@ -1243,7 +1249,7 @@ assert.match(runSendTurnSource, /skillCreator: skillCreatorRequest/)
 assert.match(runSendTurnSource, /extractSkillUpdateProposals\(answer\)/)
 assert.match(runSendTurnSource, /this\.skillUpdateTransaction\.prepare\([\s\S]{0,180}skillUpdateTarget\.path/)
 assert.match(runSendTurnSource, /skillUpdatePendingPath = skillUpdaterTurn && !skillUpdateOffer/)
-assert.match(mainSource, /\.filter\(\(message\) =>[\s\S]{0,220}!message\.localSkillStatus && !message\.localSkillChoice[\s\S]{0,120}\.map\(\(\{ id, role, parts \}\)/)
+assert.match(mainSource, /\.filter\(\(message\) =>[\s\S]{0,220}!message\.localSkillStatus && !message\.localSkillChoice[\s\S]{0,120}\.map\(\(\{ id, role, parts, savedDrafts \}, index, talk\)/)
 assert.match(updateCardSource, /确认并更新到/)
 assert.match(
   updateCardSource,
@@ -1251,12 +1257,12 @@ assert.match(
 )
 assert.match(updateCardSource, /不会额外保存 Skill 历史版本/)
 assert.doesNotMatch(updateCardSource, /prepareRestore|确认恢复到|单独确认删除/)
-assert.match(mainSource, /input\.localSkill\?\.output === 'create-note'[\s\S]{0,220}extractCreateNoteBlocks\(lastText\)\.blocks\.length > 0[\s\S]{0,80}!plan\.plan/)
-assert.match(mainSource, /answerPlan\.plan && extractCreateNoteBlocks\(answer\)\.blocks\.length > 0/)
+assert.match(mainSource, /input\.localSkill\?\.output === 'create-note'[\s\S]{0,220}extractCreateNoteBlocks\(lastText, this\.readsDraftMarks\(\)\)\.blocks\.length > 0[\s\S]{0,140}!plan\.plan/)
+assert.match(mainSource, /answerPlan\.plan \? extractCreateNoteBlocks\(answer, this\.readsDraftMarks\(\)\)\.blocks : \[\][^]{0,500}?doubled\.length > 0 && \(!this\.plugin\.autoSaveCached\(\) \|\| doubled\.every\(/)
 assert.match(mainSource, /Boolean\(input\.resumeQuestion\)[\s\S]{0,280}vaultWriteFlowRetryReason/)
 assert.match(
   mainSource,
-  /const localSkillTurnPolicy = localSkill[\s\S]{0,160}resolveLocalSkillTurnPolicy\(localSkill\.output, text\)/,
+  /let localSkillTurnPolicy = localSkill[\s\S]{0,160}resolveLocalSkillTurnPolicy\(localSkill\.output, text\)/,
   '每轮必须先按用户只读要求覆盖 Skill 默认输出',
 )
 assert.match(
